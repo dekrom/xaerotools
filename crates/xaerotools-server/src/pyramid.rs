@@ -17,9 +17,8 @@
 //! to the pure in-memory behaviour.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use rusqlite::Connection;
 
@@ -40,10 +39,13 @@ const WRITE_QUEUE_CAP: usize = 8192;
 pub(crate) struct PyramidStore {
     read: Mutex<Connection>,
     tx: mpsc::SyncSender<ThumbRow>,
-    /// Committed write batches so far. Lets a caller skip a bbox prefetch it
-    /// already ran when nothing new can have landed since.
-    writes: Arc<AtomicU64>,
 }
+
+/// Bbox reads narrower than this many columns run one statement per column.
+/// The primary key is (dir, rx, rz), so a single range statement seeks on rx
+/// only and walks every rz of each column in the slab; per column, rz is a
+/// seek too. Past this width the statement count costs more than the walk.
+const PER_COLUMN_SPAN: i64 = 64;
 
 fn open_conn(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -77,8 +79,9 @@ fn open_conn(path: &Path) -> Result<Connection, String> {
 
 /// Bump when the renderer's output changes: stored thumbnails are rendered
 /// pixels, so a new algorithm must retire every old row or the map shows a
-/// patchwork of old and new looks. Checked via `PRAGMA user_version`.
-const RENDER_ALGO_VERSION: i32 = 2;
+/// patchwork of old and new looks. Checked via `PRAGMA user_version`, and part
+/// of every tile ETag so browsers do not revalidate old-look tiles either.
+pub(crate) const RENDER_ALGO_VERSION: i32 = 2;
 
 impl PyramidStore {
     /// Opens (or creates) the store. `Err` is advisory — callers run without.
@@ -98,28 +101,19 @@ impl PyramidStore {
         }
         let write = open_conn(path)?;
         let (tx, rx) = mpsc::sync_channel::<ThumbRow>(WRITE_QUEUE_CAP);
-        let writes = Arc::new(AtomicU64::new(0));
-        let writes_w = writes.clone();
         std::thread::Builder::new()
             .name("xt-pyramid-write".into())
-            .spawn(move || writer_loop(write, rx, writes_w))
+            .spawn(move || writer_loop(write, rx))
             .map_err(|e| e.to_string())?;
         Ok(PyramidStore {
             read: Mutex::new(read),
             tx,
-            writes,
         })
     }
 
     /// Queues one region's thumbnails. Never blocks; a full queue drops.
     pub(crate) fn put(&self, row: ThumbRow) {
         let _ = self.tx.try_send(row);
-    }
-
-    /// Monotonic count of committed write batches. Equal counts before and
-    /// after mean a repeated bbox prefetch cannot find anything new.
-    pub(crate) fn writes(&self) -> u64 {
-        self.writes.load(Ordering::Acquire)
     }
 
     /// Every stored thumbnail inside the bbox (inclusive), as
@@ -137,6 +131,31 @@ impl PyramidStore {
     ) -> Vec<(i32, i32, u64, Vec<u8>)> {
         let col = if want_32 { "t32" } else { "t8" };
         let conn = self.read.lock().unwrap();
+        let row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        };
+        if (rx1 as i64) - (rx0 as i64) < PER_COLUMN_SPAN {
+            let sql = format!(
+                "SELECT rx, rz, mtime, {col} FROM thumbs
+                 WHERE dir = ?1 AND rx = ?2 AND rz BETWEEN ?3 AND ?4"
+            );
+            let Ok(mut stmt) = conn.prepare_cached(&sql) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for rx in rx0..=rx1 {
+                match stmt.query_map(rusqlite::params![dir, rx, rz0, rz1], row) {
+                    Ok(it) => out.extend(it.filter_map(|r| r.ok())),
+                    Err(_) => return Vec::new(),
+                }
+            }
+            return out;
+        }
         let sql = format!(
             "SELECT rx, rz, mtime, {col} FROM thumbs
              WHERE dir = ?1 AND rx BETWEEN ?2 AND ?3 AND rz BETWEEN ?4 AND ?5"
@@ -144,14 +163,7 @@ impl PyramidStore {
         let Ok(mut stmt) = conn.prepare_cached(&sql) else {
             return Vec::new();
         };
-        let rows = stmt.query_map(rusqlite::params![dir, rx0, rx1, rz0, rz1], |r| {
-            Ok((
-                r.get::<_, i32>(0)?,
-                r.get::<_, i32>(1)?,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        });
+        let rows = stmt.query_map(rusqlite::params![dir, rx0, rx1, rz0, rz1], row);
         match rows {
             Ok(it) => it.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
@@ -181,7 +193,7 @@ impl PyramidStore {
 
 /// Drains the queue into batched transactions. Exits when every sender is
 /// dropped (server shutdown).
-fn writer_loop(conn: Connection, rx: mpsc::Receiver<ThumbRow>, writes: Arc<AtomicU64>) {
+fn writer_loop(conn: Connection, rx: mpsc::Receiver<ThumbRow>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         // Take whatever else is already queued, up to one transaction's worth.
@@ -215,14 +227,9 @@ fn writer_loop(conn: Connection, rx: mpsc::Receiver<ThumbRow>, writes: Arc<Atomi
             conn.execute_batch("COMMIT")?;
             Ok(())
         };
-        match write() {
-            Ok(()) => {
-                writes.fetch_add(1, Ordering::Release);
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                eprintln!("pyramid store write failed: {e}");
-            }
+        if let Err(e) = write() {
+            let _ = conn.execute_batch("ROLLBACK");
+            eprintln!("pyramid store write failed: {e}");
         }
     }
 }
@@ -271,11 +278,18 @@ mod tests {
         assert!(store.load_one("/maps/a", 3, -4, 999).is_none());
         assert!(store.load_one("/maps/b", 3, -4, 1000).is_none());
 
-        let hits = store.load_bbox("/maps/a", 0, -10, 10, 10, false);
-        assert_eq!(hits.len(), 2);
-        assert!(hits
-            .iter()
-            .any(|&(rx, rz, m, ref b)| (rx, rz, m) == (3, -4, 1000) && b == &vec![2; 4]));
+        // A narrow bbox reads column by column, a wide one in one range scan;
+        // both see the same rows and honour the rz bounds.
+        for (rx0, rx1) in [(0, 10), (-1000, 1000)] {
+            let hits = store.load_bbox("/maps/a", rx0, -10, rx1, 10, false);
+            assert_eq!(hits.len(), 2);
+            assert!(hits
+                .iter()
+                .any(|&(rx, rz, m, ref b)| (rx, rz, m) == (3, -4, 1000) && b == &vec![2; 4]));
+            let hits = store.load_bbox("/maps/a", rx0, 0, rx1, 10, true);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0], (5, 5, 2000, vec![3; 8]));
+        }
 
         // Replacing at a newer mtime wins.
         store.put(ThumbRow {

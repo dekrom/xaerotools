@@ -14,7 +14,10 @@ pub mod render;
 pub mod waypoints;
 
 pub use codec::{CodecError, FormatVersion};
-pub use codec::{decode_region, encode_region, read_region_container, write_region_container};
+pub use codec::{
+    check_encoded, decode_region, encode_region, peek_region_version, read_region_container,
+    write_region_container,
+};
 pub use model::{BiomeRef, DecodedRegion, Overlay, Palettes, Pixel, Region, Tile, TileChunk};
 
 /// Write version: everything is re-encoded as major 7, minor 8, including

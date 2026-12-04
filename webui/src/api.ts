@@ -67,8 +67,14 @@ export interface StateJson {
   atlasDir?: string | null;
   /** Merge tools are local-only; false when served with --lan. */
   toolsEnabled: boolean;
-  /** Where region uploads land (per-player backups + merged tree). */
-  ingestDir?: string;
+  /** Where region uploads land (per-player backups + merged tree). Null for
+   *  a password-mode viewer. */
+  ingestDir?: string | null;
+  /** True when the server listens on every interface (--lan). */
+  lan?: boolean;
+  /** `http://<LAN address>:<port>` under --lan, sent only to a browser on
+   *  the server's own machine; null otherwise or when none was found. */
+  lanUrl?: string | null;
   /** Overlay palette, in match order. Absent from a pre-0.3 server. */
   hlPalette?: HlPaletteJson[];
 }
@@ -308,6 +314,8 @@ export interface HelloEvent {
   type: 'hello';
   players: PosEvent[];
   v: number;
+  /** Server clock, unix ms: replayed `players[].t` are on it. */
+  now?: number;
 }
 
 export interface StateChangedEvent {
@@ -322,11 +330,12 @@ export interface PlayerRemovedEvent {
   v: number;
 }
 
-/** The live-preview canvas changed inside these regions (dim resource key). */
+/** The live-preview canvas changed inside these regions (dim resource key),
+ *  or anywhere in that dimension when null. */
 export interface PreviewEvent {
   type: 'preview';
   dim: string;
-  regions: [number, number][];
+  regions: [number, number][] | null;
   v: number;
 }
 

@@ -30,7 +30,7 @@ also puts `xaerotools` on your PATH with an app-menu launcher.
 
 ```
 ./target/release/xaerotools                 # finds your maps, opens the viewer in your browser
-./target/release/xaerotools help            # usage: serve, merge, db-merge, waypoints, tokens, render, stats, doctor
+./target/release/xaerotools help            # usage: serve, merge, db-merge, waypoints, tokens, render, stats, doctor, import-anvil, import-zvcr
 ```
 
 Map folders are detected across the vanilla launcher and CurseForge,

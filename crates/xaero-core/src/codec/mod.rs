@@ -11,6 +11,8 @@ pub use reader::decode_region;
 pub use writer::encode_region;
 pub use zipio::{read_region_container, write_region_container};
 
+use crate::model::DecodedRegion;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatVersion {
     pub major: u16,
@@ -48,6 +50,46 @@ pub enum CodecError {
     TooLarge { bytes: u64, limit: u64 },
     #[error("invalid NBT in state palette: {0}")]
     Nbt(String),
+    #[error("re-encoded region does not read back whole ({0})")]
+    Reencode(String),
+}
+
+/// The save version of a region file, read from its container without
+/// inflating or decoding the rest — cheap enough to ask of every file in a
+/// layer. Pre-versioned saves report 0.0; a version newer than the decoder
+/// reads is returned, not refused.
+pub fn peek_region_version(container: &[u8]) -> Result<FormatVersion, CodecError> {
+    // 0xFF marker + the version word.
+    reader::stream_version(&zipio::read_region_prefix(container, 5)?)
+}
+
+/// Confirms that `stream`, the encoder's output for `region`, reads back as
+/// the whole region. [`decode_region`] alone cannot tell: past the header it
+/// reports a desynchronised stream as `Ok`, with `truncated` or `trailing`
+/// set.
+pub fn check_encoded(region: &DecodedRegion, stream: &[u8]) -> Result<(), CodecError> {
+    let tiles = |dr: &DecodedRegion| -> usize {
+        dr.region
+            .chunks
+            .iter()
+            .map(|(_, c)| c.tiles.iter().flatten().count())
+            .sum()
+    };
+    let back = decode_region(stream)?;
+    if back.truncated || back.trailing != 0 {
+        return Err(CodecError::Reencode(format!(
+            "truncated={} trailing={}",
+            back.truncated, back.trailing
+        )));
+    }
+    if tiles(&back) != tiles(region) {
+        return Err(CodecError::Reencode(format!(
+            "{} tiles in, {} tiles back",
+            tiles(region),
+            tiles(&back)
+        )));
+    }
+    Ok(())
 }
 
 impl CodecError {
@@ -130,5 +172,55 @@ impl WrExt for Vec<u8> {
     #[inline]
     fn w_i32(&mut self, v: i32) {
         self.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &[u8] = include_bytes!("../../tests/fixtures/legacy/v0.7_-10000_-1.zip");
+    const MAJOR8: &[u8] = include_bytes!("../../tests/fixtures/major8/v8.8_null_-6_1.zip");
+
+    #[test]
+    fn peek_reads_the_version_without_decoding() {
+        let v = |bytes: &[u8]| peek_region_version(bytes).map(|v| (v.major, v.minor));
+        assert_eq!(v(LEGACY).unwrap(), (0, 7));
+        assert_eq!(v(MAJOR8).unwrap(), (8, 8));
+        // A bare stream, and one whose first byte is already a chunk marker.
+        assert_eq!(v(&[0xFF, 0x00, 0x07, 0x00, 0x08, 0x23]).unwrap(), (7, 8));
+        assert_eq!(v(&[0x23, 0xFF, 0xFF]).unwrap(), (0, 0));
+        // A version the decoder refuses is still reported, so a caller can
+        // tell "too new" from "not a region".
+        assert_eq!(v(&[0xFF, 0x00, 0x09, 0x00, 0x08]).unwrap(), (9, 8));
+        assert!(matches!(v(&[]), Err(CodecError::Empty)));
+        assert!(matches!(
+            v(&[0xFF, 0x00, 0x07]),
+            Err(CodecError::TruncatedHeader)
+        ));
+    }
+
+    #[test]
+    fn check_encoded_catches_what_decode_tolerates() {
+        let region = decode_region(&read_region_container(LEGACY).unwrap()).unwrap();
+        let stream = encode_region(&region);
+        check_encoded(&region, &stream).unwrap();
+
+        // Cut mid-tile: decode_region still answers Ok, with `truncated` set.
+        let cut = &stream[..stream.len() - 3];
+        assert!(decode_region(cut).is_ok());
+        assert!(matches!(
+            check_encoded(&region, cut),
+            Err(CodecError::Reencode(_))
+        ));
+
+        // A stream that reads cleanly but carries fewer tiles than it should.
+        let mut fewer = region.clone();
+        fewer.region.chunks.pop();
+        let short = encode_region(&fewer);
+        assert!(matches!(
+            check_encoded(&region, &short),
+            Err(CodecError::Reencode(_))
+        ));
     }
 }

@@ -53,6 +53,9 @@ body {
   top: 10px;
   left: 10px;
   z-index: 950;
+  /* On a phone the buttons outgrow the screen: scroll them, never clip them. */
+  max-width: calc(100vw - 20px);
+  overflow-x: auto;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -80,6 +83,8 @@ body {
   font-size: 12.5px;
   padding: 4px 10px;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .tb-btn:hover {
@@ -552,6 +557,10 @@ button:hover {
   animation: tile-loading-pulse 1.2s ease-in-out infinite;
 }
 
+#live-state {
+  color: #ffb52e;
+}
+
 @keyframes tile-loading-pulse {
   50% {
     opacity: 0.35;
@@ -726,6 +735,16 @@ button:hover {
   padding: 0 7px;
 }
 
+.token-seen {
+  color: var(--fg-dim);
+  font-size: 11px;
+  word-break: normal;
+}
+
+.token-seen.live {
+  color: #3faf5f;
+}
+
 /* --------------------------------------------------------------- live share */
 
 #token-reveal-value {
@@ -770,6 +789,8 @@ button:hover {
 .welcome {
   position: fixed;
   inset: 0;
+  /* Clear of the toolbar and status bar, which stay on top of the card. */
+  padding: 30px 0 10px;
   overflow-y: auto;
   display: flex;
   align-items: center;

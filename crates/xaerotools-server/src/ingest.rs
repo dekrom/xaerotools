@@ -11,7 +11,8 @@
 //! - `players/<player>/world-map/<world>/...` — the uploader's bytes verbatim,
 //!   a per-client backup of exactly what their game saved.
 //! - `merged/world-map/<world>/...` — tile-merged across every uploader
-//!   (incoming tiles win, tiles it lacks survive), the shared group map.
+//!   (the newer observation's tiles win, tiles one side lacks survive), the
+//!   shared group map.
 //!
 //! Both trees are ordinary Xaero layouts and are served as auto-managed roots,
 //! so the viewer, merge tools, stats and doctor all work on them unchanged.
@@ -19,6 +20,7 @@
 //! ever writes inside the ingest dir — scanned user roots stay read-only.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +30,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use xaero_core::naming::is_multiworld_folder;
+use xaero_core::naming::{is_multiworld_folder, CAVE_LAYER_FULL};
+use xaero_core::DecodedRegion;
 
 use crate::live::{bucket_allow, Bucket};
 use crate::{lock_ok, now_ms, AppState, WorldEntry};
@@ -46,8 +49,21 @@ const COORD_CAP: i32 = 100_000;
 /// so a burst of first-of-a-kind uploads (a full `.xt sync` of a many-world
 /// instance) shares one rescan instead of clearing every viewer per world.
 const RESCAN_COALESCE: Duration = Duration::from_secs(2);
+/// Region stores allowed to run at once. A store decodes up to four regions
+/// (the upload, the player's previous copy, the merged file, the self-check),
+/// and a crafted upload decodes to hundreds of MB, so this bounds peak memory;
+/// four still keeps pace with several friends syncing at their upload rate.
+const STORE_CONCURRENCY: usize = 4;
+/// Write-lock stripes: uploads of different regions merge in parallel.
+const WRITE_STRIPES: usize = 64;
 /// Makes temp names unique per call, on top of the pid.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The answer to an upload whose world folder name fails `safe_segment`. A
+/// friend's client names that folder after their own server-list entry, so
+/// the fix is the host's to make.
+pub(crate) const BAD_WORLD_NAME: &str = "bad world folder name — the server host can store it \
+     under an accepted name with `xaerotools serve --ingest-alias FROM=TO`";
 
 pub(crate) struct IngestState {
     /// Rate buckets keyed by *validated* player name.
@@ -55,26 +71,57 @@ pub(crate) struct IngestState {
     /// Highlight-row uploads get their own budget: a client streaming chunk
     /// finds must not spend the allowance a region upload needs.
     pub(crate) hl_rate: Mutex<HashMap<String, Bucket>>,
-    /// Serializes read-modify-write cycles on the merged tree: two uploads of
-    /// the same region must not interleave decode/merge/rename, and a
-    /// highlight upsert must not land mid-rename.
-    pub(crate) write_lock: Mutex<()>,
+    /// Serialize read-modify-write cycles per region: two uploads of the same
+    /// coordinate must not interleave decode/merge/rename, in the merged tree
+    /// or in a backup. Picked by `write_lock`.
+    write_locks: [Mutex<()>; WRITE_STRIPES],
+    /// Serializes highlight upserts into the server's databases.
+    pub(crate) hl_lock: Mutex<()>,
+    /// Caps concurrent region stores (see `STORE_CONCURRENCY`).
+    store_gate: Arc<tokio::sync::Semaphore>,
+    /// `serve --ingest-alias`: a client's world folder name -> the folder its
+    /// uploads are stored under.
+    aliases: HashMap<String, String>,
     /// Serializes "new layer appeared" rescans so an upload burst triggers one
-    /// rescan, not one per request.
+    /// rescan, not one per request — and, with them, the folder check and
+    /// `/api/roots`, which rescan too.
     pub(crate) rescan_gate: tokio::sync::Mutex<()>,
     /// When an upload last forced a rescan (see `RESCAN_COALESCE`).
     last_rescan: Mutex<Option<Instant>>,
 }
 
 impl IngestState {
-    pub(crate) fn new() -> IngestState {
+    pub(crate) fn new(aliases: HashMap<String, String>) -> IngestState {
         IngestState {
             rate: Mutex::new(HashMap::new()),
             hl_rate: Mutex::new(HashMap::new()),
-            write_lock: Mutex::new(()),
+            write_locks: std::array::from_fn(|_| Mutex::new(())),
+            hl_lock: Mutex::new(()),
+            store_gate: Arc::new(tokio::sync::Semaphore::new(STORE_CONCURRENCY)),
+            aliases,
             rescan_gate: tokio::sync::Mutex::new(()),
             last_rescan: Mutex::new(None),
         }
+    }
+
+    /// Replaces a client's world folder name with its `--ingest-alias`
+    /// target. Runs before validation, so a name the filesystem rule refuses
+    /// can still be stored under an accepted one.
+    pub(crate) fn alias_world(&self, world: &mut String) {
+        if let Some(to) = self.aliases.get(world.as_str()) {
+            *world = to.clone();
+        }
+    }
+
+    /// The write lock of one region of one layer. Keyed without the player,
+    /// so every player's backup and the merged file of a coordinate share it;
+    /// the layer path is lowercased because a case-insensitive filesystem
+    /// stores two spellings of a world in one folder.
+    fn write_lock(&self, q: &RegionQuery) -> &Mutex<()> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        layer_rel(q).to_string_lossy().to_lowercase().hash(&mut h);
+        (q.rx, q.rz).hash(&mut h);
+        &self.write_locks[(h.finish() % WRITE_STRIPES as u64) as usize]
     }
 }
 
@@ -86,6 +133,11 @@ impl IngestState {
 /// whether a rescan ran.
 pub(crate) async fn rescan_for_upload(st: &Arc<AppState>, still_needed: impl Fn() -> bool) -> bool {
     let _gate = st.ingest.rescan_gate.lock().await;
+    // A rescan that ran while this request queued may already cover it; only
+    // a request that still needs one sits out the coalesce window.
+    if !still_needed() {
+        return false;
+    }
     let last = *lock_ok(&st.ingest.last_rescan);
     if let Some(wait) = last.and_then(|t| RESCAN_COALESCE.checked_sub(t.elapsed())) {
         tokio::time::sleep(wait).await;
@@ -117,6 +169,57 @@ pub(crate) fn ingest_roots(ingest_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Removes the temp files of uploads that a crash or kill cut short between
+/// write and rename. Their names carry a pid and sequence number no later run
+/// reuses, so nothing else would ever remove them. A name with this process's
+/// pid belongs to an upload in flight and is left alone.
+pub(crate) fn sweep_stale_temps(ingest_dir: &Path) {
+    let own = std::process::id();
+    let mut removed = 0usize;
+    let mut stack = vec![ingest_dir.join("players"), ingest_dir.join("merged")];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("ingest: temp sweep cannot read {}: {e}", dir.display());
+                continue;
+            }
+        };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else if kind.is_file()
+                && upload_temp_pid(&e.file_name().to_string_lossy()).is_some_and(|pid| pid != own)
+            {
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => removed += 1,
+                    Err(err) => eprintln!("ingest: cannot remove {}: {err}", e.path().display()),
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        eprintln!("region ingest: removed {removed} temp file(s) left by interrupted uploads");
+    }
+}
+
+/// The pid in a `write_atomic` temp name, `<name>.tmp-xt-<pid>-<seq>`.
+fn upload_temp_pid(name: &str) -> Option<u32> {
+    let (_, tail) = name.rsplit_once(".tmp-xt-")?;
+    let (pid, seq) = tail.split_once('-')?;
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct RegionQuery {
     world: String,
@@ -130,8 +233,9 @@ pub(crate) struct RegionQuery {
 
 /// One path segment as a client may name it (world folders can carry spaces,
 /// `$`/`%` escapes, dots). No separators, no traversal, no hidden files.
-/// Also the mint-time rule for player names (`/api/tokens`).
-pub(crate) fn safe_segment(s: &str) -> bool {
+/// Also the mint-time rule for player names (`/api/tokens`) and for
+/// `--ingest-alias` targets.
+pub fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('.')
@@ -141,7 +245,7 @@ pub(crate) fn safe_segment(s: &str) -> bool {
 
 fn validate(q: &RegionQuery) -> Result<(), &'static str> {
     if !safe_segment(&q.world) {
-        return Err("bad world folder name");
+        return Err(BAD_WORLD_NAME);
     }
     if !safe_segment(&q.dim)
         || xaero_core::naming::Dimension::from_worldmap_folder(&q.dim).is_none()
@@ -151,8 +255,14 @@ fn validate(q: &RegionQuery) -> Result<(), &'static str> {
     if !safe_segment(&q.mw) || !is_multiworld_folder(&q.mw) {
         return Err("bad multiworld folder name");
     }
-    if q.rx.abs() > COORD_CAP || q.rz.abs() > COORD_CAP {
+    // unsigned_abs, because i32::MIN.abs() overflows.
+    if q.rx.unsigned_abs() > COORD_CAP as u32 || q.rz.unsigned_abs() > COORD_CAP as u32 {
         return Err("region coordinates out of range");
+    }
+    // A cave layer is the layer's top block Y >> 4 (a dimension spans at most
+    // Y -2032..2031), or Xaero's full-column sentinel.
+    if matches!(q.cave, Some(n) if n != CAVE_LAYER_FULL && !(-128..=127).contains(&n)) {
+        return Err("cave layer out of range");
     }
     Ok(())
 }
@@ -247,11 +357,121 @@ fn upload_mtime(headers: &HeaderMap) -> u64 {
         .map_or(now, |ms| ms.min(now))
 }
 
-/// The whole blocking side of one upload: decode-validate, back up verbatim,
-/// merge into the shared tree. `mtime_ms` is when the client's game wrote the
-/// file — it becomes the backup's mtime and decides which side's tiles win in
-/// the merged tree. Factored off the handler so tests can drive it without
-/// HTTP.
+/// The answer that makes a client retry an upload later.
+const TRUNCATED: &str = "region is truncated — retry after the file settles";
+
+/// The region file of one coordinate in `dir`, either extension, with its
+/// bytes; None when there is none.
+fn read_region_file(dir: &Path, rx: i32, rz: i32) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    for ext in ["zip", "xaero"] {
+        let path = dir.join(format!("{rx}_{rz}.{ext}"));
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(Some((path, bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        }
+    }
+    Ok(None)
+}
+
+/// The tiles of `incoming` that differ from this player's previous upload of
+/// the region (`previous`, its backup as it was before this upload). None
+/// when there is no usable previous upload: then the whole file stands for
+/// one observation.
+fn changed_since(
+    previous: Option<&(PathBuf, Vec<u8>)>,
+    bytes: &[u8],
+    incoming: &DecodedRegion,
+) -> Option<DecodedRegion> {
+    let previous = previous?;
+    if previous.1.as_slice() == bytes {
+        return Some(DecodedRegion {
+            version: incoming.version,
+            region: Default::default(),
+            palettes: Default::default(),
+            truncated: false,
+            trailing: 0,
+        });
+    }
+    decode_previous(previous).map(|dec| xaero_core::merge::changed_tiles(&dec, incoming))
+}
+
+/// This player's previous upload of the region, decoded; None when it does
+/// not decode whole.
+fn decode_previous((path, prev): &(PathBuf, Vec<u8>)) -> Option<DecodedRegion> {
+    match xaero_core::read_region_container(prev).and_then(|s| xaero_core::decode_region(&s)) {
+        Ok(dec) if !dec.truncated => Some(dec),
+        Ok(_) => {
+            eprintln!(
+                "ingest: previous backup {} is truncated — merging by whole-file time",
+                path.display()
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "ingest: previous backup {} does not decode ({e}) — merging by whole-file time",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// The tiles of `incoming` changed since this player's `previous` upload whose
+/// slot in `merged` still holds exactly that previous tile. As far as the
+/// server can tell nobody has replaced the player's own observation there, so
+/// the change is taken as the newest one of that slot even when the file as a
+/// whole is older than `merged`. A tile is content without a time, so one
+/// case is beyond telling: someone else re-observed that very same tile after
+/// a change and back (a crop, a trapdoor), and the older change then wins.
+fn own_changes(
+    previous: &DecodedRegion,
+    merged: &DecodedRegion,
+    incoming: &DecodedRegion,
+) -> DecodedRegion {
+    let fresh = xaero_core::merge::changed_tiles(previous, incoming);
+    let replaced = xaero_core::merge::changed_tiles(previous, merged);
+    let chunks = fresh
+        .region
+        .chunks
+        .into_iter()
+        .filter_map(|(key, chunk)| {
+            let other = replaced.region.chunk(key >> 4, key & 0xF);
+            let tiles: Vec<Option<xaero_core::Tile>> = chunk
+                .tiles
+                .into_iter()
+                .enumerate()
+                .map(|(t, tile)| tile.filter(|_| other.is_none_or(|r| r.tiles[t].is_none())))
+                .collect();
+            tiles
+                .iter()
+                .any(Option::is_some)
+                .then_some((key, xaero_core::TileChunk { tiles }))
+        })
+        .collect();
+    DecodedRegion {
+        region: xaero_core::Region { chunks },
+        ..fresh
+    }
+}
+
+/// Which of an upload's two files it actually changed, so only those are
+/// announced to viewers.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    pub(crate) backup: bool,
+    pub(crate) merged: bool,
+    /// The region's chunks the upload holds a tile of: the live-preview
+    /// chunks it replaces.
+    pub(crate) held: crate::preview::ChunkMask,
+}
+
+/// The whole blocking side of one upload: decode-validate, merge into the
+/// shared tree, back up verbatim. `mtime_ms` is when the client's game wrote
+/// the file — it becomes the backup's mtime and decides which side's tiles
+/// win in the merged tree. Factored off the handler so tests can drive it
+/// without HTTP.
 pub(crate) fn store_upload(
     ingest_dir: &Path,
     write_lock: &Mutex<()>,
@@ -259,45 +479,54 @@ pub(crate) fn store_upload(
     q: &RegionQuery,
     bytes: &[u8],
     mtime_ms: u64,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<Stored, (StatusCode, String)> {
     let bad = |m: &str| (StatusCode::BAD_REQUEST, m.to_string());
-    let stream = xaero_core::read_region_container(bytes)
-        .map_err(|e| bad(&format!("unreadable region container: {e}")))?;
+    let internal = |m: String| (StatusCode::INTERNAL_SERVER_ERROR, m);
+    let stream = match xaero_core::read_region_container(bytes) {
+        Ok(stream) => stream,
+        // A zip cut short has no central directory yet.
+        Err(xaero_core::CodecError::Zip(_)) if bytes.starts_with(b"PK") => {
+            return Err(bad(TRUNCATED))
+        }
+        Err(e) => return Err(bad(&format!("unreadable region container: {e}"))),
+    };
     let incoming = xaero_core::decode_region(&stream)
         .map_err(|e| bad(&format!("region does not decode: {e}")))?;
     if incoming.truncated {
+        if incoming.region.chunks.is_empty() {
+            // Not one whole chunk: no game wrote this, and a retry cannot help.
+            return Err(bad("region does not decode: no complete chunk record"));
+        }
         // The client has the complete file; a short read means it caught the
         // game mid-write. Rejecting makes it retry after the file settles.
-        return Err(bad("region is truncated — retry after the file settles"));
+        return Err(bad(TRUNCATED));
     }
 
     let rel = layer_rel(q);
-    // One upload at a time across both trees: two uploads of one coordinate
-    // must not interleave in the backup any more than in the merged
-    // read-modify-write. A poisoned lock is taken back rather than turning
-    // every later upload into a 500.
+    // Every upload of this coordinate, from any player, holds this lock, so
+    // they never interleave in a backup or in the merged read-modify-write.
+    // A poisoned lock is taken back rather than turning every later upload
+    // into a 500.
     let _guard = lock_ok(write_lock);
     let backup_dir = ingest_dir.join("players").join(player).join(&rel);
-    write_region_file(&backup_dir, q.rx, q.rz, bytes, Some(mtime_ms))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
     let merged_dir = ingest_dir.join("merged").join(&rel);
-    let existing = ["zip", "xaero"]
-        .iter()
-        .map(|ext| merged_dir.join(format!("{}_{}.{ext}", q.rx, q.rz)))
-        .find(|p| p.is_file());
-    let existing_mtime = existing
-        .as_ref()
-        .map(|p| crate::config::mtime_ms(p))
-        .unwrap_or(0);
-    let merged_from_existing = existing.and_then(|path| {
-        // An unreadable merged file (torn write from a crash) must not wedge
+    let previous = read_region_file(&backup_dir, q.rx, q.rz).unwrap_or_else(|e| {
+        eprintln!("ingest: {e} — merging by whole-file time");
+        None
+    });
+    let existing = read_region_file(&merged_dir, q.rx, q.rz).map_err(|e| {
+        // Only a missing file may be replaced outright: anything else would
+        // swap the group's map for this one upload.
+        eprintln!("ingest: {e}");
+        internal(e)
+    })?;
+    let merged_from_existing = existing.and_then(|(path, old)| {
+        // An undecodable merged file (torn write from a crash) must not wedge
         // the coordinate forever: fall through to a fresh verbatim copy.
-        let old = std::fs::read(&path).ok()?;
-        let dec =
-            xaero_core::read_region_container(&old).and_then(|s| xaero_core::decode_region(&s));
+        let dec = xaero_core::read_region_container(&old)
+            .and_then(|s| xaero_core::decode_region(&s).map(|dec| (s, dec)));
         match dec {
-            Ok(dec) => Some(dec),
+            Ok((old_stream, dec)) => Some((path, old_stream, dec)),
             Err(e) => {
                 eprintln!(
                     "ingest: replacing unreadable merged {}: {e}",
@@ -307,41 +536,125 @@ pub(crate) fn store_upload(
             }
         }
     });
-    match merged_from_existing {
-        None => write_region_file(&merged_dir, q.rx, q.rz, bytes, Some(mtime_ms))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
-        Some(old) => {
+    let merged = match merged_from_existing {
+        None => {
+            write_region_file(&merged_dir, q.rx, q.rz, bytes, Some(mtime_ms)).map_err(internal)?;
+            true
+        }
+        Some((path, old_stream, old)) => {
+            let existing_mtime = crate::config::mtime_ms(&path);
             // Tiles from the newer observation win, whichever side that is: a
             // client syncing a months-old map must not overwrite what a fresher
-            // upload already put here. Tiles only one side has survive, and the
-            // merged file carries the newer of the two times — the folder
-            // merger weighs conflicts by mtime, so it must never look newer
-            // than what it holds.
-            let merged = if existing_mtime > mtime_ms {
-                xaero_core::merge::merge_regions(&old, &incoming)
+            // upload already put here, and tiles only one side has survive.
+            // A file carries one mtime for all its tiles, and the game
+            // re-stamps a file it merely passes, so when this player's last
+            // upload is at hand only the tiles that changed since then carry
+            // the upload's time; the rest rank below what is already here.
+            // `claimed` is the newest observation the upload brings.
+            let (merged, claimed) = if mtime_ms < existing_mtime {
+                // Older than the file, so it only fills holes — except where
+                // the file still holds this player's own last tile and the
+                // player has changed it since. Otherwise a change whose upload
+                // lands after someone else's newer stamp (a slower link, a
+                // clock behind) is lost, and once the backup moves on it no
+                // longer even counts as a change. Only for an upload newer
+                // than the backup: an old copy re-sent must not undo it.
+                let own = previous
+                    .as_ref()
+                    .filter(|(path, prev)| {
+                        prev.as_slice() != bytes && crate::config::mtime_ms(path) < mtime_ms
+                    })
+                    .and_then(decode_previous)
+                    .map(|prev| own_changes(&prev, &old, &incoming));
+                let merged = match own {
+                    Some(own) if !own.region.chunks.is_empty() => xaero_core::merge::merge_regions(
+                        &xaero_core::merge::merge_regions(&own, &old),
+                        &incoming,
+                    ),
+                    _ => xaero_core::merge::merge_regions(&old, &incoming),
+                };
+                (merged, mtime_ms)
             } else {
-                xaero_core::merge::merge_regions(&incoming, &old)
+                match changed_since(previous.as_ref(), bytes, &incoming) {
+                    None => (xaero_core::merge::merge_regions(&incoming, &old), mtime_ms),
+                    Some(fresh) if fresh.region.chunks.is_empty() => (
+                        xaero_core::merge::merge_regions(&old, &incoming),
+                        existing_mtime,
+                    ),
+                    Some(fresh) => (
+                        xaero_core::merge::merge_regions(
+                            &xaero_core::merge::merge_regions(&fresh, &old),
+                            &incoming,
+                        ),
+                        mtime_ms,
+                    ),
+                }
             };
             let stream = xaero_core::encode_region(&merged);
-            xaero_core::decode_region(&stream).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("merge self-check: {e}"),
+            // The mtime is the merged file's identity to every cache (tiles,
+            // ETags, thumbnails, pyramid.db) and its weight in the folder
+            // merger, which must never see it newer than what it holds. So
+            // unchanged content keeps the file as it is unless a newer
+            // observation confirmed it, and changed content always moves the
+            // time — 1 ms past the old one when the upload brings nothing
+            // newer, a step a filesystem with coarser mtimes (FAT, ext3,
+            // HFS+) loses.
+            if stream == old_stream {
+                if claimed > existing_mtime {
+                    filetime::set_file_mtime(&path, file_time(claimed))
+                        .map_err(|e| internal(format!("set mtime {}: {e}", path.display())))?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                xaero_core::check_encoded(&merged, &stream)
+                    .map_err(|e| internal(format!("merge self-check: {e}")))?;
+                let container = xaero_core::write_region_container(&stream)
+                    .map_err(|e| internal(format!("zip: {e}")))?;
+                write_region_file(
+                    &merged_dir,
+                    q.rx,
+                    q.rz,
+                    &container,
+                    Some(claimed.max(existing_mtime + 1)),
                 )
-            })?;
-            let container = xaero_core::write_region_container(&stream)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("zip: {e}")))?;
-            write_region_file(
-                &merged_dir,
-                q.rx,
-                q.rz,
-                &container,
-                Some(existing_mtime.max(mtime_ms)),
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                .map_err(internal)?;
+                true
+            }
         }
-    }
-    Ok(())
+    };
+    // The backup goes last: the next upload's changes are measured against
+    // it, so it must not run ahead of a merge that failed.
+    let backup = match &previous {
+        Some((path, prev))
+            if prev.as_slice() == bytes && crate::config::mtime_ms(path) == mtime_ms =>
+        {
+            false
+        }
+        _ => {
+            write_region_file(&backup_dir, q.rx, q.rz, bytes, Some(mtime_ms)).map_err(internal)?;
+            true
+        }
+    };
+    Ok(Stored {
+        backup,
+        merged,
+        held: crate::preview::chunk_mask(&incoming.region),
+    })
+}
+
+/// The preview canvas whose chunks an upload of this layer replaces: the
+/// surface, and the Nether's full-column layer, which is what the
+/// roof-removed nether preview depicts. None for a numbered cave layer — not
+/// the terrain the canvas shows.
+fn preview_canvas(q: &RegionQuery) -> Option<String> {
+    let dim = xaero_core::naming::Dimension::from_worldmap_folder(&q.dim)?;
+    let replaces = match q.cave {
+        None => true,
+        Some(n) => n == CAVE_LAYER_FULL && dim == xaero_core::naming::Dimension::Nether,
+    };
+    replaces.then(|| dim.resource_key())
 }
 
 /// True when both ingest roots already carry this (world, dim, mw, cave) — the
@@ -375,7 +688,7 @@ fn layer_known(worlds: &[WorldEntry], st: &AppState, player: &str, q: &RegionQue
 pub(crate) async fn ingest_region(
     State(st): State<Arc<AppState>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    Query(q): Query<RegionQuery>,
+    Query(mut q): Query<RegionQuery>,
     headers: HeaderMap,
     req: axum::extract::Request,
 ) -> Response {
@@ -398,6 +711,7 @@ pub(crate) async fn ingest_region(
         )
             .into_response();
     }
+    st.ingest.alias_world(&mut q.world);
     if let Err(msg) = validate(&q) {
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
@@ -425,19 +739,27 @@ pub(crate) async fn ingest_region(
         return (StatusCode::BAD_REQUEST, "empty body").into_response();
     }
     let mtime_ms = upload_mtime(&headers);
+    let read_ms = now_ms();
 
     let known_before = layer_known(&st.worlds.read().unwrap().clone(), &st, &player, &q);
+    // Taken only now that the body is in, so a slow sender never holds a
+    // slot; owned by the store task, so a client that hangs up cannot free
+    // its slot while the decode it started is still running.
+    let Ok(permit) = st.ingest.store_gate.clone().acquire_owned().await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "upload gate closed").into_response();
+    };
     let st2 = st.clone();
     let player2 = player.clone();
     let stored = tokio::task::spawn_blocking(move || {
         let out = store_upload(
             &st2.ingest_dir,
-            &st2.ingest.write_lock,
+            st2.ingest.write_lock(&q),
             &player2,
             &q,
             &body,
             mtime_ms,
         );
+        drop(permit);
         (out, q)
     })
     .await;
@@ -448,61 +770,59 @@ pub(crate) async fn ingest_region(
             return (StatusCode::INTERNAL_SERVER_ERROR, "store task failed").into_response();
         }
     };
-    if let Err((code, msg)) = stored {
-        return (code, msg).into_response();
-    }
+    let stored = match stored {
+        Ok(stored) => stored,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
 
     // Nudge the invalidation pipeline directly instead of waiting for inotify
     // to notice our own writes — the upload is visible in the viewer within
     // one debounce interval even on filesystems with unreliable watches. The
-    // debouncer re-stats, so the synthesized extension does not matter.
+    // debouncer re-stats, so the synthesized extension does not matter. A
+    // file the upload left as it was is not announced.
     let rel = layer_rel(&q);
     let file = format!("{}_{}.zip", q.rx, q.rz);
-    for root in [
-        st.ingest_dir.join("players").join(&player),
-        st.ingest_dir.join("merged"),
+    for (changed, root) in [
+        (stored.backup, st.ingest_dir.join("players").join(&player)),
+        (stored.merged, st.ingest_dir.join("merged")),
     ] {
-        let _ = st
-            .live
-            .fs_tx
-            .send(crate::live::FsEvent::Path(root.join(&rel).join(&file)));
+        if changed {
+            let _ = st
+                .live
+                .fs_tx
+                .send(crate::live::FsEvent::Path(root.join(&rel).join(&file)));
+        }
     }
-    // The authoritative region replaces any live-preview chunks it covers —
+    // The authoritative region replaces the live-preview chunks it holds —
     // but only after the fresh tiles have had time to reach viewers (debounce
     // plus a refresh round-trip). The preview layer draws on top, so clearing
     // it immediately flashed the *old* map for a second before the new
     // imagery landed underneath; cleared late, the swap is invisible because
     // near-identical imagery is already there. Until then the canvas briefly
-    // keeps chunks the upload also covers, which depict the same terrain.
-    if let Some(dim) = xaero_core::naming::Dimension::from_worldmap_folder(&q.dim) {
-        let dim_key = dim.resource_key();
+    // keeps chunks the upload also holds, which depict the same terrain.
+    if let Some(dim_key) = preview_canvas(&q) {
         let st3 = st.clone();
-        let (rx, rz) = (q.rx, q.rz);
+        let (rx, rz, held) = (q.rx, q.rz, stored.held);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-            if st3.preview.evict_region(&dim_key, rx, rz) {
-                let seq = st3
-                    .live
-                    .seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                let msg = serde_json::json!({
-                    "type": "preview", "dim": dim_key,
-                    "regions": [[rx, rz]], "v": seq,
-                });
-                let _ = st3.live.tx.send(msg.to_string());
+            if st3.preview.evict_region(&dim_key, rx, rz, &held, read_ms) {
+                crate::preview::announce(&st3, &dim_key, serde_json::json!([[rx, rz]]));
             }
         });
     }
 
     if !known_before {
         // First region of a new world/dim/mw (or a brand-new player root): the
-        // world list has to grow and the watcher re-arm. Coalesced so a burst
-        // of such uploads costs one rescan.
-        rescan_for_upload(&st, || {
-            !layer_known(&st.worlds.read().unwrap().clone(), &st, &player, &q)
-        })
-        .await;
+        // world list has to grow and the watcher to cover it. Coalesced so a burst
+        // of such uploads costs one rescan. The answer does not wait for it:
+        // the upload is already stored, and the rescan may sit out the
+        // coalesce window.
+        tokio::spawn(async move {
+            rescan_for_upload(&st, || {
+                !layer_known(&st.worlds.read().unwrap().clone(), &st, &player, &q)
+            })
+            .await;
+        });
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -542,6 +862,40 @@ mod tests {
         let mut far = q("w", "null", "mw$default");
         far.rx = COORD_CAP + 1;
         assert!(validate(&far).is_err());
+        far.rx = i32::MIN;
+        assert!(validate(&far).is_err());
+        far.rx = 0;
+        far.rz = i32::MIN;
+        assert!(validate(&far).is_err());
+        // Cave layers: Y >> 4 of any buildable height, or the full-column id.
+        let mut cave = q("w", "null", "mw$default");
+        for n in [CAVE_LAYER_FULL, -128, 0, 127] {
+            cave.cave = Some(n);
+            assert!(validate(&cave).is_ok(), "cave {n}");
+        }
+        for n in [-129, 128, 999_999, i32::MAX] {
+            cave.cave = Some(n);
+            assert!(validate(&cave).is_err(), "cave {n}");
+        }
+    }
+
+    #[test]
+    fn aliases_rename_the_world_and_a_coordinate_is_one_lock() {
+        let st = IngestState::new(HashMap::from([(
+            "Multiplayer_2b2t [main]".to_string(),
+            "Multiplayer_2b2t".to_string(),
+        )]));
+        let mut world = "Multiplayer_2b2t [main]".to_string();
+        st.alias_world(&mut world);
+        assert_eq!(world, "Multiplayer_2b2t");
+        let mut other = "Multiplayer_2b2t.org".to_string();
+        st.alias_world(&mut other);
+        assert_eq!(other, "Multiplayer_2b2t.org");
+        // Two spellings a case-insensitive filesystem stores in one folder.
+        assert!(std::ptr::eq(
+            st.write_lock(&q("World", "null", "mw$default")),
+            st.write_lock(&q("WORLD", "null", "mw$default"))
+        ));
     }
 
     #[test]
@@ -559,6 +913,305 @@ mod tests {
     /// now never bites.
     const T1: u64 = 1_700_000_000_000;
     const T2: u64 = T1 + 86_400_000;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xt-ingest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A region container holding flat grass tiles in chunk (0,0), one per
+    /// `(slot, height)`.
+    fn region(tiles: &[(usize, i16)]) -> Vec<u8> {
+        let mut slots: Vec<Option<xaero_core::Tile>> = (0..16).map(|_| None).collect();
+        for &(slot, height) in tiles {
+            slots[slot] = Some(xaero_core::Tile {
+                pixels: (0..256)
+                    .map(|_| xaero_core::Pixel {
+                        params: 0,
+                        state: None,
+                        height,
+                        legacy_height: None,
+                        top_height: None,
+                        overlays: Default::default(),
+                        biome: None,
+                    })
+                    .collect(),
+                interp_version: 1,
+                cave_start: 0,
+                cave_depth: 32,
+            });
+        }
+        let dr = DecodedRegion {
+            version: xaero_core::FormatVersion { major: 7, minor: 8 },
+            region: xaero_core::Region {
+                chunks: vec![(0, xaero_core::TileChunk { tiles: slots })],
+            },
+            palettes: Default::default(),
+            truncated: false,
+            trailing: 0,
+        };
+        xaero_core::write_region_container(&xaero_core::encode_region(&dr)).unwrap()
+    }
+
+    /// `(slot, height)` of every tile in chunk (0,0) of a region file.
+    fn tiles_of(path: &Path) -> Vec<(usize, i16)> {
+        let dec = xaero_core::read_region_container(&std::fs::read(path).unwrap())
+            .and_then(|s| xaero_core::decode_region(&s))
+            .unwrap();
+        let chunk = dec.region.chunk(0, 0).unwrap();
+        (0..16)
+            .filter_map(|t| {
+                chunk.tiles[t]
+                    .as_ref()
+                    .map(|tile| (t, tile.pixels[0].height))
+            })
+            .collect()
+    }
+
+    const LAYER: &str = "world-map/W/null/mw$default";
+
+    #[test]
+    fn only_tiles_changed_since_a_players_last_upload_carry_its_time() {
+        let dir = scratch("delta");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let merged = dir.join(format!("merged/{LAYER}/1_-2.zip"));
+        store_upload(&dir, &lock, "Alice", &req, &region(&[(0, 10), (1, 10)]), T1).unwrap();
+        // Bob maps tile 0 later: a base built since Alice was there.
+        store_upload(&dir, &lock, "Bob", &req, &region(&[(0, 50)]), T2).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 10)]);
+
+        // Alice's game saves the region again today. Tile 1 is re-mapped,
+        // tile 0 is what she already sent: her file's new mtime must not
+        // revert Bob's base to her old view.
+        let t3 = T2 + 1_000;
+        let again = region(&[(0, 10), (1, 20)]);
+        store_upload(&dir, &lock, "Alice", &req, &again, t3).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20)]);
+        assert_eq!(crate::config::mtime_ms(&merged), t3);
+
+        // Re-stamped without a change, it claims nothing at all.
+        let stored = store_upload(&dir, &lock, "Alice", &req, &again, t3 + 1_000).unwrap();
+        assert!(stored.backup && !stored.merged);
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20)]);
+        assert_eq!(crate::config::mtime_ms(&merged), t3);
+
+        // Carol has no earlier upload of the region to compare with, so her
+        // whole file is one observation, and it is the newest.
+        store_upload(&dir, &lock, "Carol", &req, &region(&[(0, 70)]), t3 + 2_000).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 70), (1, 20)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alice's change reaches the server after Bob's newer upload of the same
+    /// region. Where the merged file still holds her own last tile, her change
+    /// is the newest view of it, late or not; where Bob's tile is, his stays.
+    #[test]
+    fn a_late_upload_still_updates_the_players_own_tiles() {
+        let dir = scratch("late");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let merged = dir.join(format!("merged/{LAYER}/1_-2.zip"));
+        store_upload(&dir, &lock, "Alice", &req, &region(&[(0, 10), (1, 10)]), T1).unwrap();
+        store_upload(&dir, &lock, "Bob", &req, &region(&[(0, 50), (5, 50)]), T2).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 10), (5, 50)]);
+
+        let late = T2 - 500;
+        store_upload(
+            &dir,
+            &lock,
+            "Alice",
+            &req,
+            &region(&[(0, 20), (1, 20)]),
+            late,
+        )
+        .unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20), (5, 50)]);
+
+        // Her next save, newer than everything, is measured against that
+        // backup: tile 1 is unchanged and simply stays hers.
+        let next = region(&[(0, 20), (1, 20), (2, 30)]);
+        store_upload(&dir, &lock, "Alice", &req, &next, T2 + 60_000).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20), (2, 30), (5, 50)]);
+
+        // An old copy of her map re-sent later must not undo her newer tile.
+        store_upload(&dir, &lock, "Alice", &req, &region(&[(1, 10)]), T1).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20), (2, 30), (5, 50)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merged_time_moves_exactly_when_the_merged_content_does() {
+        let dir = scratch("stamp");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let merged = dir.join(format!("merged/{LAYER}/1_-2.zip"));
+        let alice = region(&[(0, 10)]);
+        let stored = store_upload(&dir, &lock, "Alice", &req, &alice, T2).unwrap();
+        assert!(stored.backup && stored.merged);
+
+        // The same upload again writes nothing, so nothing is announced.
+        let stored = store_upload(&dir, &lock, "Alice", &req, &alice, T2).unwrap();
+        assert!(!stored.backup && !stored.merged);
+        assert_eq!(std::fs::read(&merged).unwrap(), alice);
+        assert_eq!(crate::config::mtime_ms(&merged), T2);
+
+        // An older copy that fills a hole changes the file, so its time moves
+        // one ms past the newer observation it still holds.
+        let bob = region(&[(1, 30)]);
+        store_upload(&dir, &lock, "Bob", &req, &bob, T1).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 10), (1, 30)]);
+        assert_eq!(crate::config::mtime_ms(&merged), T2 + 1);
+        let stored = store_upload(&dir, &lock, "Bob", &req, &bob, T1).unwrap();
+        assert!(!stored.backup && !stored.merged);
+        assert_eq!(crate::config::mtime_ms(&merged), T2 + 1);
+
+        // A newer observation of exactly what is there moves the time and
+        // leaves the bytes.
+        let before = std::fs::read(&merged).unwrap();
+        let stored = store_upload(&dir, &lock, "Carol", &req, &before, T2 + 5_000).unwrap();
+        assert!(stored.merged);
+        assert_eq!(std::fs::read(&merged).unwrap(), before);
+        assert_eq!(crate::config::mtime_ms(&merged), T2 + 5_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_upload_replaces_the_surface_preview_of_the_chunks_its_file_holds() {
+        let dir = scratch("held");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        // Region-local chunk (0,0) is tile slot 0, chunk (1,1) is slot 5.
+        let stored =
+            store_upload(&dir, &lock, "Alice", &req, &region(&[(0, 10), (5, 10)]), T1).unwrap();
+        let mut held = [0u32; 32];
+        held[0] = 1;
+        held[1] = 1 << 1;
+        assert_eq!(stored.held, held);
+        // What the uploaded file holds, not what the merged file now does.
+        let stored = store_upload(&dir, &lock, "Bob", &req, &region(&[(1, 30)]), T2).unwrap();
+        let mut held = [0u32; 32];
+        held[0] = 1 << 1;
+        assert_eq!(stored.held, held);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut surface = q("W", "null", "mw$default");
+        assert_eq!(
+            preview_canvas(&surface).as_deref(),
+            Some("minecraft:overworld")
+        );
+        for cave in [3, -4, CAVE_LAYER_FULL] {
+            surface.cave = Some(cave);
+            assert_eq!(preview_canvas(&surface), None, "overworld cave {cave}");
+        }
+        let mut nether = q("W", "DIM-1", "mw$default");
+        assert_eq!(
+            preview_canvas(&nether).as_deref(),
+            Some("minecraft:the_nether")
+        );
+        nether.cave = Some(CAVE_LAYER_FULL);
+        assert_eq!(
+            preview_canvas(&nether).as_deref(),
+            Some("minecraft:the_nether")
+        );
+        nether.cave = Some(2);
+        assert_eq!(preview_canvas(&nether), None);
+    }
+
+    #[test]
+    fn a_cut_zip_is_retried_and_garbage_is_not() {
+        let dir = scratch("cut");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let full = region(&[(0, 10)]);
+        let (code, msg) =
+            store_upload(&dir, &lock, "Alice", &req, &full[..full.len() / 2], T1).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("truncated"), "{msg}");
+        let (code, msg) =
+            store_upload(&dir, &lock, "Alice", &req, b"not a region", T1).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(!msg.contains("truncated"), "{msg}");
+        assert!(!dir.exists(), "a rejected upload writes nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_merged_file_fails_the_upload_instead_of_being_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unreadable");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let merged = dir.join(format!("merged/{LAYER}/1_-2.zip"));
+        let backup = dir.join(format!("players/Alice/{LAYER}/1_-2.zip"));
+        store_upload(&dir, &lock, "Alice", &req, &region(&[(0, 10)]), T1).unwrap();
+        store_upload(&dir, &lock, "Bob", &req, &region(&[(1, 30)]), T2).unwrap();
+        let (merged_before, backup_before) = (
+            std::fs::read(&merged).unwrap(),
+            std::fs::read(&backup).unwrap(),
+        );
+
+        let set_mode =
+            |mode| std::fs::set_permissions(&merged, std::fs::Permissions::from_mode(mode));
+        set_mode(0o000).unwrap();
+        if std::fs::read(&merged).is_ok() {
+            eprintln!("this user reads mode-000 files (root?); skipping");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let change = region(&[(0, 11)]);
+        let failed = store_upload(&dir, &lock, "Alice", &req, &change, T2 + 1_000);
+        set_mode(0o644).unwrap();
+        assert_eq!(failed.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read(&merged).unwrap(),
+            merged_before,
+            "merged left alone"
+        );
+        // The backup must not run ahead of the failed merge: the retry is
+        // measured against it.
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_before);
+
+        store_upload(&dir, &lock, "Alice", &req, &change, T2 + 1_000).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 11), (1, 30)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_temp_sweep_removes_only_upload_temps_of_other_runs() {
+        assert_eq!(upload_temp_pid("5_5.zip.tmp-xt-285168-0"), Some(285168));
+        assert_eq!(
+            upload_temp_pid("5_5.zip.tmp-xt"),
+            None,
+            "the folder merger's"
+        );
+        assert_eq!(upload_temp_pid("5_5.zip.tmp-xt-12-x"), None);
+        assert_eq!(upload_temp_pid("5_5.zip"), None);
+
+        let dir = scratch("sweep");
+        let layer = dir.join(format!("players/P/{LAYER}"));
+        let outside = dir.join("elsewhere");
+        std::fs::create_dir_all(&layer).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let own = std::process::id();
+        let stale = layer.join(format!("1_1.zip.tmp-xt-{}-3", own.wrapping_add(1)));
+        let keep = [
+            layer.join(format!("1_1.zip.tmp-xt-{own}-4")),
+            layer.join("1_1.zip"),
+            layer.join("2_2.zip.tmp-xt"),
+            outside.join(format!("3_3.zip.tmp-xt-{}-1", own.wrapping_add(1))),
+        ];
+        for f in keep.iter().chain([&stale]) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        sweep_stale_temps(&dir);
+        assert!(!stale.exists());
+        for f in &keep {
+            assert!(f.exists(), "{}", f.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     #[ignore = "requires corpus (XAERO_CORPUS)"]
@@ -634,7 +1287,8 @@ mod tests {
 
     /// The newer observation wins whichever order the uploads arrive in: a
     /// months-old sync must not overwrite tiles a fresher upload already put
-    /// in the merged tree, and the merged file's mtime is the newer of the two.
+    /// in the merged tree. The merged file's mtime is the newer of the two,
+    /// one ms past it when the older upload changed the file.
     #[test]
     #[ignore = "requires corpus (XAERO_CORPUS)"]
     fn older_upload_does_not_overwrite_newer_merged_tiles() {
@@ -696,9 +1350,11 @@ mod tests {
             let stream =
                 xaero_core::read_region_container(&std::fs::read(&merged).unwrap()).unwrap();
             assert_eq!(stream, expected, "{label}: newer tiles must win");
+            let older_second_changed_it =
+                first.1 == T2 && stream != xaero_core::read_region_container(first.0).unwrap();
             assert_eq!(
                 crate::config::mtime_ms(&merged),
-                T2,
+                if older_second_changed_it { T2 + 1 } else { T2 },
                 "{label}: merged mtime"
             );
             let _ = std::fs::remove_dir_all(&dir);

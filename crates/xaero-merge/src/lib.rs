@@ -2,7 +2,9 @@
 //!
 //! Semantics (per plan):
 //! - Unit of merge = (world, dimension, multiworld, cave-layer).
-//! - Non-conflicting region files are copied byte-for-byte, mtime preserved.
+//! - Non-conflicting region files are copied byte-for-byte, mtime preserved
+//!   (under `compat`, a region saved by a newer game than the encoder targets
+//!   is re-encoded as 7.8 instead, so every build can load the output).
 //! - Same-coordinate conflicts are merged at TILE granularity: every tile of
 //!   the preferred source (newer mtime by default) wins; tiles it lacks come
 //!   from the other file. Output is re-encoded as 7.8 with fresh palettes and
@@ -15,11 +17,12 @@
 //! - Sources are NEVER modified. Nothing is written unless `apply`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use serde::Serialize;
-use xaero_core::naming::{is_cache_dir_name, Dimension};
+use xaero_core::naming::{is_cache_dir_name, parse_region_filename, Dimension};
 use xaero_core::waypoints::{format_waypoint_line, parse_waypoints_file};
 use xaero_scan::{discover_root, index_regions, layer_dir, RegionIndex, World};
 
@@ -48,6 +51,13 @@ pub struct MergeOptions {
     pub aliases: Vec<(String, String)>,
     /// Accept the built-in base-domain alias heuristic without confirmation.
     pub auto_alias: bool,
+    /// Re-encode as 7.8 every region saved by a newer game than the encoder
+    /// targets (8.x, written by the Minecraft 26.3 build) instead of copying
+    /// it verbatim. An older build cannot read such a file: it moves it aside
+    /// and shows the area as unexplored.
+    pub compat: bool,
+    /// Tick a one-line counter on stderr during the long passes.
+    pub progress: bool,
 }
 
 impl Default for MergeOptions {
@@ -59,6 +69,8 @@ impl Default for MergeOptions {
             servers: Vec::new(),
             aliases: Vec::new(),
             auto_alias: false,
+            compat: false,
+            progress: false,
         }
     }
 }
@@ -72,7 +84,11 @@ pub struct UnitReport {
     pub only_a: usize,
     pub only_b: usize,
     pub conflicts: usize,
+    /// One line per region that could not be merged as planned: either one
+    /// side's file was kept as it stands, or the region is missing from OUT.
     pub merge_errors: Vec<String>,
+    /// How many of the regions counted above did not reach OUT at all.
+    pub missing: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -88,13 +104,21 @@ pub struct MergeReport {
     /// Things that changed the plan without losing data — a world that could
     /// not be paired because its partner was already taken, for instance.
     pub warnings: Vec<String>,
+    /// Regions re-encoded as 7.8 under `compat` (in a dry run: that would be).
+    pub transcoded: usize,
+    /// Files of a world copied whole that could not be read from their
+    /// source, one line each. They are missing from OUT.
+    pub copy_errors: Vec<String>,
+    /// Databases that could not be merged, one line each. OUT holds one
+    /// side's copy of them, unmerged.
+    pub db_errors: Vec<String>,
 }
 
 impl MergeReport {
     pub fn total_regions_out(&self) -> usize {
         self.units
             .iter()
-            .map(|u| u.only_a + u.only_b + u.conflicts)
+            .map(|u| u.only_a + u.only_b + u.conflicts - u.missing)
             .sum()
     }
 }
@@ -237,12 +261,12 @@ pub fn merge_to_output(
     // ---- unpaired worlds: wholesale copy -----------------------------------
     for (ai, wa) in worlds_a.iter().enumerate() {
         if keep(&wa.id) && !paired_a.contains(&ai) {
-            copy_world_tree(wa, out, opts.apply, opts.resume, &mut report)?;
+            copy_world_tree(wa, out, opts, &mut report)?;
         }
     }
     for (i, wb) in worlds_b.iter().enumerate() {
         if keep(&wb.id) && !used_b.contains(&i) {
-            copy_world_tree(wb, out, opts.apply, opts.resume, &mut report)?;
+            copy_world_tree(wb, out, opts, &mut report)?;
         }
     }
 
@@ -310,14 +334,18 @@ fn copy_preserving_mtime(from: &Path, to: &Path) -> Result<(), String> {
     }
     std::fs::copy(from, to)
         .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
-    // mtime is the merge's only recency signal; a copy that lost it would
-    // win every later tiebreak, so failing to carry it over is a failure.
+    carry_mtime(from, to)
+}
+
+/// Stamps `to` with the mtime of `from`. mtime is the merge's only recency
+/// signal; a copy that lost it would win every later tiebreak, so failing to
+/// carry it over is a failure.
+fn carry_mtime(from: &Path, to: &Path) -> Result<(), String> {
     let t = std::fs::metadata(from)
         .and_then(|md| md.modified())
         .map_err(|e| format!("mtime of {}: {e}", from.display()))?;
     filetime::set_file_mtime(to, filetime::FileTime::from_system_time(t))
-        .map_err(|e| format!("set mtime {}: {e}", to.display()))?;
-    Ok(())
+        .map_err(|e| format!("set mtime {}: {e}", to.display()))
 }
 
 /// `copy_preserving_mtime`, but on a resumed run an output that is already
@@ -326,6 +354,11 @@ fn copy_unless_present(from: &Path, to: &Path, resume: bool) -> Result<(), Strin
     if resume {
         if let (Ok(dst), Ok(src)) = (std::fs::metadata(to), std::fs::metadata(from)) {
             if dst.len() == src.len() {
+                // Whole, but the run may have been stopped between the copy
+                // and its stamp, which leaves the file dated "now".
+                if dst.modified().ok() != src.modified().ok() {
+                    carry_mtime(from, to)?;
+                }
                 return Ok(());
             }
         }
@@ -333,10 +366,199 @@ fn copy_unless_present(from: &Path, to: &Path, resume: bool) -> Result<(), Strin
     copy_preserving_mtime(from, to)
 }
 
+/// `copy_preserving_mtime` for a SQLite database, which is more than its main
+/// file: see [`xaero_db::snapshot_db`].
+fn snapshot_db_preserving_mtime(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    xaero_db::snapshot_db(from, to)?;
+    carry_mtime(from, to)
+}
+
 fn set_mtime_ms(path: &Path, ms: u64) -> Result<(), String> {
     let ft =
         filetime::FileTime::from_unix_time((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as u32);
     filetime::set_file_mtime(path, ft).map_err(|e| format!("set mtime {}: {e}", path.display()))
+}
+
+/// Writes `bytes` as `path` through a temporary sibling: written, fsynced,
+/// stamped, then renamed. A name that exists is therefore a whole file with
+/// its final mtime, even across a power cut — which is what `resume` relies
+/// on when it trusts an output for being there.
+fn write_atomic(path: &Path, bytes: &[u8], mtime_ms: u64) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp-xt");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("write {}: {e}", path.display()))
+        .and_then(|_| set_mtime_ms(&tmp, mtime_ms))
+        .and_then(|_| {
+            std::fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// True when `p` cannot be read from start to end. After a failed copy this
+/// tells a bad source file — which the run can step over — from a destination
+/// that cannot be written, which would fail every file after it as well.
+fn source_unreadable(p: &Path) -> bool {
+    std::fs::File::open(p)
+        .and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()))
+        .is_err()
+}
+
+/// Directory test that follows symlinks, like the scanner's: a dimension or
+/// multiworld folder may be an archive linked into the game's tree.
+fn is_dir_entry(ft: std::fs::FileType, path: &Path) -> bool {
+    ft.is_dir() || (ft.is_symlink() && path.is_dir())
+}
+
+/// Where a whole-tree copy goes next: the directory entry `path`, met while
+/// reading the folder at the end of `chain` (the canonical folders from the
+/// walk's root down to it), with the chain to enter it under — or None. The
+/// walk follows links, so it cuts those that would hold the tree again: a
+/// folder already on the chain (a link back up), or, for a link, the root or
+/// anything above it. Any other folder is entered, so a second name for one
+/// (`DIM0 -> null`) is copied under both, whichever the folder lists first.
+/// One that cannot be resolved is entered: reading it reports what is wrong.
+fn enter_dir(path: &Path, ft: std::fs::FileType, chain: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if chain.contains(&canon) || (ft.is_symlink() && chain[0].starts_with(&canon)) {
+        return None;
+    }
+    let mut next = chain.to_vec();
+    next.push(canon);
+    Some(next)
+}
+
+/// The first entry of a whole-tree walk's stack: `root` with its own chain.
+fn walk_root(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    vec![(root.to_path_buf(), vec![canon])]
+}
+
+/// The file names XaeroPlus gives its databases — the same test the scanner
+/// lists them by.
+fn is_xaeroplus_db(name: &str) -> bool {
+    name.starts_with("XaeroPlus") && name.ends_with(".db")
+}
+
+/// A one-line stderr counter for the long passes, in the shape of the CLI's
+/// own region sweeps: a million-region layer takes minutes, and silence reads
+/// as a hang. `total` is `None` where the files are counted as they are met.
+struct Ticker<'a> {
+    on: bool,
+    label: &'a str,
+    total: Option<usize>,
+    done: AtomicUsize,
+}
+
+impl<'a> Ticker<'a> {
+    fn new(on: bool, label: &'a str, total: Option<usize>) -> Self {
+        Ticker {
+            on,
+            label,
+            total,
+            done: AtomicUsize::new(0),
+        }
+    }
+
+    fn shown(&self) -> bool {
+        self.on && self.total.is_none_or(|t| t > 8192)
+    }
+
+    fn tick(&self) {
+        if !self.shown() {
+            return;
+        }
+        let n = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if !n.is_multiple_of(4096) {
+            return;
+        }
+        match self.total {
+            Some(total) => eprint!("\r{:78}\r{}: {n} / {total} regions", "", self.label),
+            None => eprint!("\r{:78}\r{}: {n} files", "", self.label),
+        }
+    }
+
+    /// Wipes the counter line, so whatever is printed next starts clean.
+    fn clear(&self) {
+        if self.shown() && self.done.load(Ordering::Relaxed) >= 4096 {
+            eprint!("\r{:78}\r", "");
+        }
+    }
+}
+
+/// `bytes` — a region file — re-encoded as a 7.8 container, or `None` when
+/// the region does not read whole: then only the file as it stands holds
+/// everything it has, and re-encoding would write out less.
+fn reencode_region(bytes: &[u8]) -> Option<Vec<u8>> {
+    let stream = xaero_core::read_region_container(bytes).ok()?;
+    let dec = xaero_core::decode_region(&stream).ok()?;
+    if dec.truncated || dec.trailing != 0 {
+        return None;
+    }
+    let encoded = xaero_core::encode_region(&dec);
+    xaero_core::check_encoded(&dec, &encoded).ok()?;
+    xaero_core::write_region_container(&encoded).ok()
+}
+
+/// Puts a region that needs no merging into `out_dir`: a byte-for-byte copy,
+/// or — under `compat`, for a save newer than the encoder writes — its 7.8
+/// re-encoding. Returns whether it was (in a dry run: would be) re-encoded. A
+/// dry run writes nothing, and reads the file only when `compat` has to know
+/// what version it is — from the header alone, so it counts by version.
+fn place_region(
+    from: &Path,
+    out_dir: &Path,
+    rx: i32,
+    rz: i32,
+    opts: &MergeOptions,
+) -> Result<bool, String> {
+    let verbatim = || -> Result<bool, String> {
+        if opts.apply {
+            copy_unless_present(from, &out_dir.join(from.file_name().unwrap()), opts.resume)?;
+        }
+        Ok(false)
+    };
+    if !opts.compat {
+        return verbatim();
+    }
+    let bytes = std::fs::read(from).map_err(|e| format!("read {}: {e}", from.display()))?;
+    let newer =
+        xaero_core::peek_region_version(&bytes).is_ok_and(|v| v.major > xaero_core::WRITE_MAJOR);
+    if !newer {
+        return verbatim();
+    }
+    if !opts.apply {
+        return Ok(true);
+    }
+    let Some(container) = reencode_region(&bytes) else {
+        return verbatim();
+    };
+    let out_path = out_dir.join(format!("{rx}_{rz}.zip"));
+    // Written through a temp file and renamed, so on a resumed run one that
+    // is present is whole.
+    if !(opts.resume && out_path.exists()) {
+        let mtime = std::fs::metadata(from)
+            .and_then(|md| md.modified())
+            .map_err(|e| format!("mtime of {}: {e}", from.display()))?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+        write_atomic(&out_path, &container, mtime)?;
+    }
+    Ok(true)
 }
 
 /// Copies one world tree (minus caches, temp files and the mod's own backups)
@@ -348,21 +570,31 @@ fn set_mtime_ms(path: &Path, ms: u64) -> Result<(), String> {
 fn copy_world_tree(
     w: &World,
     out: &Path,
-    apply: bool,
-    resume: bool,
+    opts: &MergeOptions,
     report: &mut MergeReport,
 ) -> Result<(), String> {
     if let Some(wm) = &w.world_map_path {
-        copy_world_map_tree(
-            wm,
-            &out.join("world-map").join(&w.id),
-            apply,
-            resume,
-            report,
-        )?;
+        copy_world_map_tree(wm, &out.join("world-map").join(&w.id), opts, report)?;
     }
     if let Some(mm) = &w.minimap_path {
-        copy_minimap_tree(mm, &out.join("minimap").join(&w.id), apply, resume, report)?;
+        copy_minimap_tree(mm, &out.join("minimap").join(&w.id), opts, report)?;
+    }
+    Ok(())
+}
+
+/// Books the outcome of copying one file of a world that is copied whole. A
+/// file its source will not give back is reported and stepped over — one bad
+/// file must not hold up every other, nor block a resume for good — while a
+/// destination that cannot be written fails them all, and stops the run.
+fn note_copy(
+    copied: Result<(), String>,
+    from: &Path,
+    report: &mut MergeReport,
+) -> Result<(), String> {
+    match copied {
+        Ok(()) => report.aux_copied += 1,
+        Err(e) if source_unreadable(from) => report.copy_errors.push(e),
+        Err(e) => return Err(e),
     }
     Ok(())
 }
@@ -371,12 +603,13 @@ fn copy_world_tree(
 fn copy_world_map_tree(
     wm: &Path,
     dst_world: &Path,
-    apply: bool,
-    resume: bool,
+    opts: &MergeOptions,
     report: &mut MergeReport,
 ) -> Result<(), String> {
-    let mut stack = vec![wm.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let label = format!("copying {}", wm.display());
+    let ticker = Ticker::new(opts.progress, &label, None);
+    let mut stack = walk_root(wm);
+    while let Some((dir, chain)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -384,7 +617,7 @@ fn copy_world_map_tree(
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
+            if is_dir_entry(ft, &path) {
                 // Caches are derived, and the mod's own snapshots
                 // (`<version>_backup_<n>/`, `XaeroPlus-db-backups/`) are
                 // superseded copies — on a real archive the DB backups
@@ -395,29 +628,72 @@ fn copy_world_map_tree(
                 {
                     continue;
                 }
-                stack.push(path);
-            } else if !xaero_core::naming::is_transient_artifact(&name) {
-                let rel = path.strip_prefix(wm).unwrap();
-                report.aux_copied += 1;
-                if apply {
-                    copy_unless_present(&path, &dst_world.join(rel), resume)?;
+                if let Some(next) = enter_dir(&path, ft, &chain) {
+                    stack.push((path, next));
                 }
+            } else if !xaero_core::naming::is_transient_artifact(&name) {
+                let to = dst_world.join(path.strip_prefix(wm).unwrap());
+                let copied = if let Some((rx, rz, _)) = parse_region_filename(&name) {
+                    place_region(&path, to.parent().unwrap(), rx, rz, opts)
+                        .map(|reencoded| report.transcoded += usize::from(reencoded))
+                } else if !opts.apply {
+                    Ok(())
+                } else if is_xaeroplus_db(&name) {
+                    // A plain copy that is already there is only trusted
+                    // while the source has nothing waiting in its WAL.
+                    match snapshot_db_unless_present(&path, &to, opts.resume) {
+                        // SQLite refuses a damaged page, or a WAL it cannot
+                        // map, where the file's bytes still copy: the paired
+                        // path keeps a side for the same failure.
+                        Err(e) if !source_unreadable(&path) => {
+                            report.db_errors.push(format!(
+                                "db {}: {e} — copied its main file as it is, without any rows still in its WAL",
+                                path.display()
+                            ));
+                            copy_unless_present(&path, &to, opts.resume)
+                        }
+                        snapshot => snapshot,
+                    }
+                } else {
+                    copy_unless_present(&path, &to, opts.resume)
+                };
+                note_copy(copied, &path, report)?;
+                ticker.tick();
             }
         }
     }
+    ticker.clear();
     Ok(())
+}
+
+/// `snapshot_db_preserving_mtime`, but on a resumed run a copy that is already
+/// there at the right size is left untouched — unless the source has rows
+/// waiting in its WAL, in which case the snapshot is not a copy of the main
+/// file and its size proves nothing.
+fn snapshot_db_unless_present(from: &Path, to: &Path, resume: bool) -> Result<(), String> {
+    if resume && !xaero_db::has_wal_rows(from) {
+        if let (Ok(dst), Ok(src)) = (std::fs::metadata(to), std::fs::metadata(from)) {
+            if dst.len() == src.len() {
+                // As in `copy_unless_present`: stopped between copy and stamp.
+                if dst.modified().ok() != src.modified().ok() {
+                    carry_mtime(from, to)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+    snapshot_db_preserving_mtime(from, to)
 }
 
 /// The minimap half of a world (waypoints + config), copied whole into `dst_mm`.
 fn copy_minimap_tree(
     mm: &Path,
     dst_mm: &Path,
-    apply: bool,
-    resume: bool,
+    opts: &MergeOptions,
     report: &mut MergeReport,
 ) -> Result<(), String> {
-    let mut stack = vec![mm.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = walk_root(mm);
+    while let Some((dir, chain)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -425,17 +701,21 @@ fn copy_minimap_tree(
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
+            if is_dir_entry(ft, &path) {
                 if xaero_core::naming::is_minimap_backup_dir_name(&name) {
                     continue;
                 }
-                stack.push(path);
+                if let Some(next) = enter_dir(&path, ft, &chain) {
+                    stack.push((path, next));
+                }
             } else if !xaero_core::naming::is_transient_artifact(&name) {
                 let rel = path.strip_prefix(mm).unwrap();
-                report.aux_copied += 1;
-                if apply {
-                    copy_unless_present(&path, &dst_mm.join(rel), resume)?;
-                }
+                let copied = if opts.apply {
+                    copy_unless_present(&path, &dst_mm.join(rel), opts.resume)
+                } else {
+                    Ok(())
+                };
+                note_copy(copied, &path, report)?;
             }
         }
     }
@@ -469,7 +749,7 @@ fn merge_world_pair(
         // still unioned — a minimap-only instance carries waypoints, and two
         // wholesale copies would keep only the second side's.
         (Some(wm), None) | (None, Some(wm)) => {
-            copy_world_map_tree(wm, &out_world, opts.apply, opts.resume, report)?;
+            copy_world_map_tree(wm, &out_world, opts, report)?;
         }
         (None, None) => {}
     }
@@ -592,7 +872,9 @@ fn merge_world_map_pair(
         }
     }
 
-    for unit in units.values() {
+    // Multiworld ids that hold regions, per dimension and side.
+    let mut mw_in_use: BTreeMap<&str, [BTreeSet<&str>; 2]> = BTreeMap::new();
+    for ((key_dim, _, _), unit) in &units {
         let dir_a = unit
             .dim_a
             .as_ref()
@@ -611,6 +893,11 @@ fn merge_world_map_pair(
         };
         let idx_a = index(dir_a.as_deref())?;
         let idx_b = index(dir_b.as_deref())?;
+        for (side, idx) in [&idx_a, &idx_b].into_iter().enumerate() {
+            if !idx.entries.is_empty() {
+                mw_in_use.entry(key_dim.as_str()).or_default()[side].insert(unit.mw.as_str());
+            }
+        }
         // Output folder name: prefer B's original name, else A's.
         let out_dim_folder = unit.dim_b.clone().or(unit.dim_a.clone()).unwrap();
         let out_dir = layer_dir(out_world, &out_dim_folder, &unit.mw, unit.cave);
@@ -624,7 +911,18 @@ fn merge_world_map_pair(
             only_b: 0,
             conflicts: 0,
             merge_errors: Vec::new(),
+            missing: 0,
         };
+        let label = match unit.cave {
+            None => format!("{}/{}/{}", ur.world, ur.dim, ur.mw),
+            Some(n) => format!("{}/{}/{} cave:{n}", ur.world, ur.dim, ur.mw),
+        };
+        let only_b = idx_b
+            .entries
+            .keys()
+            .filter(|c| !idx_a.entries.contains_key(c))
+            .count();
+        let ticker = Ticker::new(opts.progress, &label, Some(idx_a.entries.len() + only_b));
 
         let mut conflicts: Vec<(i32, i32)> = Vec::new();
         for &coord in idx_a.entries.keys() {
@@ -632,43 +930,59 @@ fn merge_world_map_pair(
                 conflicts.push(coord);
             } else {
                 ur.only_a += 1;
-                if opts.apply {
-                    let from = idx_a.region_path(coord.0, coord.1).unwrap();
-                    copy_unless_present(
-                        &from,
-                        &out_dir.join(from.file_name().unwrap()),
-                        opts.resume,
-                    )?;
-                }
+                place_one_side(&idx_a, coord, &out_dir, opts, &mut ur, report)?;
+                ticker.tick();
             }
         }
         for &coord in idx_b.entries.keys() {
             if !idx_a.entries.contains_key(&coord) {
                 ur.only_b += 1;
-                if opts.apply {
-                    let from = idx_b.region_path(coord.0, coord.1).unwrap();
-                    copy_unless_present(
-                        &from,
-                        &out_dir.join(from.file_name().unwrap()),
-                        opts.resume,
-                    )?;
-                }
+                place_one_side(&idx_b, coord, &out_dir, opts, &mut ur, report)?;
+                ticker.tick();
             }
         }
         ur.conflicts = conflicts.len();
 
         if opts.apply && !conflicts.is_empty() {
             std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-            let errors: Vec<String> = conflicts
+            let transcoded = AtomicUsize::new(0);
+            let outcomes: Vec<Result<Option<String>, String>> = conflicts
                 .par_iter()
-                .filter_map(|&(rx, rz)| {
-                    merge_one_conflict(&idx_a, &idx_b, rx, rz, &out_dir, opts.prefer, opts.resume)
-                        .err()
+                .map(|&(rx, rz)| {
+                    let outcome =
+                        merge_one_conflict(&idx_a, &idx_b, rx, rz, &out_dir, opts, &transcoded);
+                    ticker.tick();
+                    outcome
                 })
                 .collect();
-            ur.merge_errors = errors;
+            report.transcoded += transcoded.into_inner();
+            for outcome in outcomes {
+                match outcome {
+                    Ok(None) => {}
+                    Ok(Some(kept)) => ur.merge_errors.push(kept),
+                    Err(e) => {
+                        ur.merge_errors.push(e);
+                        ur.missing += 1;
+                    }
+                }
+            }
         }
+        ticker.clear();
         report.units.push(ur);
+    }
+    // One world, one dimension, one map on each side — but filed under two
+    // multiworld ids. Units are keyed by that id, so nothing pairs up: both
+    // folders reach OUT and the game shows whichever matches its own id. A
+    // second, empty folder on one side is a different map and stays quiet.
+    for (dim, [a, b]) in &mw_in_use {
+        if let (Some(mw_a), Some(mw_b), 1, 1) = (a.first(), b.first(), a.len(), b.len()) {
+            if mw_a != mw_b {
+                report.warnings.push(format!(
+                    "{}: {dim} is in {mw_a}/ on A and in {mw_b}/ on B — different multiworld ids, so the two are kept side by side as separate maps, not merged; the game shows the one matching its own id",
+                    wb.id
+                ));
+            }
+        }
     }
 
     // ---- aux files ---------------------------------------------------------
@@ -729,103 +1043,181 @@ fn merge_world_map_pair(
     db_names.extend(wa.databases.iter().cloned());
     db_names.extend(wb.databases.iter().cloned());
     for db in &db_names {
-        if xaero_db::drawing::is_drawing_db(db) {
-            // Drawing DBs use their own schema (highlights/lines/texts/
-            // ellipses per dimension). Copying the newer file threw away
-            // whatever the other side had drawn — the real archive has
-            // thousands of user-drawn highlights in here.
-            let pa = wma.join(db);
-            let pb = wmb.join(db);
-            let (base, other) = if mtime_of(&pa) >= mtime_of(&pb) {
-                (&pa, &pb)
-            } else {
-                (&pb, &pa)
-            };
-            if !base.is_file() {
-                continue;
-            }
-            let dest = out_world.join(db);
-            report.aux_copied += 1;
-            if opts.apply {
-                copy_preserving_mtime(base, &dest)?;
-            }
-            if other.is_file() {
-                let sources = [other.as_path()];
-                let dr = if opts.apply {
-                    xaero_db::drawing::merge_into(&dest, &sources, true)?
-                } else {
-                    // Dry run counts against the base without touching it.
-                    xaero_db::drawing::merge_into(base, &sources, false)?
-                };
-                // Same shape as a highlight merge, so it lands in the same
-                // report section and prints identically.
-                report.dbs.push(xaero_db::merge::DbMergeReport {
-                    dest: dr.dest,
-                    sources: dr.sources,
-                    tables: dr.tables,
-                    applied: dr.applied,
-                });
-            }
-            continue;
-        }
         let pa = wma.join(db);
         let pb = wmb.join(db);
-        let (base, other) = if mtime_of(&pa) >= mtime_of(&pb) {
-            (&pa, &pb)
-        } else {
-            (&pb, &pa)
-        };
-        let dest = out_world.join(db);
+        let a_is_base = mtime_of(&pa) >= mtime_of(&pb);
+        let (base, other) = if a_is_base { (&pa, &pb) } else { (&pb, &pa) };
         if !base.is_file() {
             continue;
         }
-        if opts.apply {
-            copy_preserving_mtime(base, &dest)?;
+        let dest = out_world.join(db);
+        if xaero_db::drawing::is_drawing_db(db) {
+            report.aux_copied += 1;
         }
-        if other.is_file() {
-            let sources = [other.as_path()];
-            let dbr = if opts.apply {
-                xaero_db::merge::merge_into(&dest, &sources, true)?
-            } else {
-                // Dry-run against the base in place (read-only counting).
-                xaero_db::merge::merge_into(base, &sources, false)?
-            };
-            report.dbs.push(dbr);
+        if opts.progress {
+            eprint!("\r{:78}\rmerging {db}", "");
         }
+        match merge_db_pair(db, base, other, &dest, opts.apply) {
+            Ok(Some(dbr)) => report.dbs.push(dbr),
+            Ok(None) => {}
+            // One database that will not open must not take the other nine,
+            // and the regions already written, down with it.
+            Err(e) => {
+                let kept = if opts.apply {
+                    let (base_side, other_side) = if a_is_base { ("A", "B") } else { ("B", "A") };
+                    match keep_readable_db(&[(base_side, base), (other_side, other)], &dest) {
+                        Some(side) => format!(" — kept {side}'s copy, unmerged"),
+                        None => " — OUT has no usable copy of it".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                report.db_errors.push(format!("db {db}: {e}{kept}"));
+            }
+        }
+    }
+    if opts.progress && !db_names.is_empty() {
+        eprint!("\r{:78}\r", "");
     }
     Ok(())
 }
 
+/// One region only one side has: placed in OUT, or reported and stepped over
+/// when its source cannot be read (see [`note_copy`] for where that line is
+/// drawn).
+fn place_one_side(
+    idx: &RegionIndex,
+    (rx, rz): (i32, i32),
+    out_dir: &Path,
+    opts: &MergeOptions,
+    ur: &mut UnitReport,
+    report: &mut MergeReport,
+) -> Result<(), String> {
+    if !opts.apply && !opts.compat {
+        return Ok(());
+    }
+    let from = idx.region_path(rx, rz).unwrap();
+    match place_region(&from, out_dir, rx, rz, opts) {
+        Ok(reencoded) => report.transcoded += usize::from(reencoded),
+        Err(e) if source_unreadable(&from) => {
+            ur.merge_errors.push(e);
+            ur.missing += 1;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// One XaeroPlus database of a paired world: `base` is copied to `dest` and
+/// `other`, if that side has the database too, is merged into the copy. A dry
+/// run counts against `base` in place and writes nothing.
+///
+/// Drawing DBs have their own schema (highlights/lines/texts/ellipses per
+/// dimension) and merger; taking only the newer file would throw away
+/// whatever the other side had drawn.
+fn merge_db_pair(
+    db: &str,
+    base: &Path,
+    other: &Path,
+    dest: &Path,
+    apply: bool,
+) -> Result<Option<xaero_db::merge::DbMergeReport>, String> {
+    if apply {
+        snapshot_db_preserving_mtime(base, dest)?;
+    }
+    if !other.is_file() {
+        return Ok(None);
+    }
+    let target = if apply { dest } else { base };
+    let sources = [other];
+    if xaero_db::drawing::is_drawing_db(db) {
+        xaero_db::drawing::merge_into(target, &sources, apply).map(|dr| Some(dr.into()))
+    } else {
+        xaero_db::merge::merge_into(target, &sources, apply).map(Some)
+    }
+}
+
+/// After a failed database merge: replaces whatever the attempt left at
+/// `dest` with a clean copy of the first side that passes SQLite's own check
+/// — opening is not enough, a damaged page that made the merge fail still
+/// opens — or, when neither does, of the first that opens, and says which one
+/// that was.
+fn keep_readable_db<'a>(sides: &[(&'a str, &Path)], dest: &Path) -> Option<&'a str> {
+    let keep = |usable: &dyn Fn(&Path) -> bool| {
+        sides.iter().find_map(|&(side, path)| {
+            (path.is_file() && usable(path) && snapshot_db_preserving_mtime(path, dest).is_ok())
+                .then_some(side)
+        })
+    };
+    keep(&|p| xaero_db::is_intact(p)).or_else(|| keep(&|p| xaero_db::open_readonly(p).is_ok()))
+}
+
+/// Merges the two files of one coordinate into `out_dir`.
+///
+/// `Ok(None)`: merged. `Ok(Some(line))`: it could not be merged and one
+/// side's file was kept exactly as it stands (under `compat`, re-encoded when
+/// it is newer than 7.8, counted in `transcoded`) — the line says which and
+/// why. `Err`: nothing reached OUT for this coordinate.
 fn merge_one_conflict(
     idx_a: &RegionIndex,
     idx_b: &RegionIndex,
     rx: i32,
     rz: i32,
     out_dir: &Path,
-    prefer: Prefer,
-    resume: bool,
-) -> Result<(), String> {
+    opts: &MergeOptions,
+    transcoded: &AtomicUsize,
+) -> Result<Option<String>, String> {
     let pa = idx_a.region_path(rx, rz).unwrap();
     let pb = idx_b.region_path(rx, rz).unwrap();
     let ma = idx_a.entries[&(rx, rz)].mtime_ms;
     let mb = idx_b.entries[&(rx, rz)].mtime_ms;
-    let a_primary = match prefer {
+    let a_primary = match opts.prefer {
         Prefer::A => true,
         Prefer::B => false,
         Prefer::Mtime => ma >= mb,
     };
     let out_path = out_dir.join(format!("{rx}_{rz}.zip"));
-    // Conflict outputs are written to a temporary file and renamed, so one that
-    // is present is whole: decoding both sides again would be wasted work.
-    if resume && out_path.exists() {
-        return Ok(());
+    // Every output of this function is written to a temporary file and
+    // renamed, so one that is present is whole: decoding both sides again
+    // would be wasted work. A kept file carries its source's own name, which
+    // may be the bare `.xaero` form.
+    if opts.resume && (out_path.exists() || out_dir.join(format!("{rx}_{rz}.xaero")).exists()) {
+        return Ok(None);
     }
     let ctx = |p: &Path, e: String| format!("{}: {e}", p.display());
     let load = |p: &Path| -> Result<xaero_core::DecodedRegion, String> {
         let bytes = std::fs::read(p).map_err(|e| ctx(p, e.to_string()))?;
+        // Anything that is not a zip is read as a bare stream, and a bare
+        // stream that does not open with the 0xFF marker as a pre-versioned
+        // save — which is how a `.zip` a power cut filled with NULs comes to
+        // "decode", as junk tiles that then replace the good side's. The game
+        // only ever opens a `.zip` as a zip; a versioned bare stream under
+        // that name is tolerated because it still holds real data.
+        if p.extension().is_some_and(|x| x == "zip")
+            && !bytes.starts_with(b"PK")
+            && bytes.first().is_some_and(|&b| b != 0xFF)
+        {
+            return Err(ctx(p, "not a zip container".into()));
+        }
         let stream =
             xaero_core::read_region_container(&bytes).map_err(|e| ctx(p, e.to_string()))?;
         xaero_core::decode_region(&stream).map_err(|e| ctx(p, e.to_string()))
+    };
+    // One side's file exactly as it stands, under its own name — or, under
+    // `compat`, re-encoded as `place_region` does for a region one side has.
+    let keep = |p: &Path, mtime_ms: u64| -> Result<(), String> {
+        let bytes = std::fs::read(p).map_err(|e| ctx(p, e.to_string()))?;
+        if opts.compat
+            && xaero_core::peek_region_version(&bytes)
+                .is_ok_and(|v| v.major > xaero_core::WRITE_MAJOR)
+        {
+            if let Some(container) = reencode_region(&bytes) {
+                write_atomic(&out_path, &container, mtime_ms)?;
+                transcoded.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        write_atomic(&out_dir.join(p.file_name().unwrap()), &bytes, mtime_ms)
     };
     let da = load(&pa);
     let db = load(&pb);
@@ -834,37 +1226,61 @@ fn merge_one_conflict(
             let (primary, secondary) = if a_primary { (&da, &db) } else { (&db, &da) };
             let merged = xaero_core::merge::merge_regions(primary, secondary);
             let stream = xaero_core::encode_region(&merged);
-            // Sanity: the merge output must decode cleanly before we keep it.
-            xaero_core::decode_region(&stream).map_err(|e| format!("self-check {rx}_{rz}: {e}"))?;
+            // Sanity: the merge output must read back whole before we keep
+            // it. If it does not, the fault is ours, and the preferred side's
+            // file is worth more than a hole.
+            if let Err(e) = xaero_core::check_encoded(&merged, &stream) {
+                let side = if a_primary {
+                    keep(&pa, ma)?;
+                    "A"
+                } else {
+                    keep(&pb, mb)?;
+                    "B"
+                };
+                return Ok(Some(format!(
+                    "{rx}_{rz}: self-check failed, copied {side} unmerged ({e})"
+                )));
+            }
             let container = xaero_core::write_region_container(&stream)
                 .map_err(|e| format!("zip {rx}_{rz}: {e}"))?;
-            // Written, fsynced, then renamed: a name that exists is a whole
-            // file even across a power cut, which is what `resume` relies on.
-            let tmp = out_dir.join(format!("{rx}_{rz}.zip.tmp-xt"));
-            let written = std::fs::File::create(&tmp)
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(&container)?;
-                    f.sync_all()
-                })
-                .and_then(|_| std::fs::rename(&tmp, &out_path));
-            if let Err(e) = written {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("write {rx}_{rz}: {e}"));
-            }
-            set_mtime_ms(&out_path, ma.max(mb))?;
-            Ok(())
+            write_atomic(&out_path, &container, ma.max(mb))?;
+            Ok(None)
         }
         // One side unreadable: keep the readable one rather than losing data.
         (Ok(_), Err(e)) => {
-            copy_preserving_mtime(&pa, &out_path)?;
-            Err(format!("{rx}_{rz}: B side unreadable, copied A ({e})"))
+            keep(&pa, ma)?;
+            Ok(Some(format!(
+                "{rx}_{rz}: B side unreadable, copied A ({e})"
+            )))
         }
         (Err(e), Ok(_)) => {
-            copy_preserving_mtime(&pb, &out_path)?;
-            Err(format!("{rx}_{rz}: A side unreadable, copied B ({e})"))
+            keep(&pb, mb)?;
+            Ok(Some(format!(
+                "{rx}_{rz}: A side unreadable, copied B ({e})"
+            )))
         }
-        (Err(ea), Err(eb)) => Err(format!("{rx}_{rz}: both unreadable ({ea}; {eb})")),
+        // Neither decodes — both may simply be newer than this build reads.
+        // A coordinate only one side had would have been copied as it is, so
+        // this one is too: the preferred side, or the other if that fails.
+        (Err(ea), Err(eb)) => {
+            let ((first, pf, mf), (second, ps, ms)) = if a_primary {
+                (("A", &pa, ma), ("B", &pb, mb))
+            } else {
+                (("B", &pb, mb), ("A", &pa, ma))
+            };
+            let side = match keep(pf, mf) {
+                Ok(()) => first,
+                Err(_) => match keep(ps, ms) {
+                    Ok(()) => second,
+                    Err(_) => {
+                        return Err(format!("{rx}_{rz}: both unreadable ({ea}; {eb})"));
+                    }
+                },
+            };
+            Ok(Some(format!(
+                "{rx}_{rz}: both unreadable, copied {side} as it is ({ea}; {eb})"
+            )))
+        }
     }
 }
 

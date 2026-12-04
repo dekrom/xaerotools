@@ -55,6 +55,10 @@ interface Selection {
 let state: StateJson;
 let sel: Selection = { w: 0, d: 0, m: 0, layer: 'surface' };
 let map: L.Map;
+/** False while the server has no map and the page is the welcome card. */
+let mapReady = false;
+/** The page was opened from a permalink, which names its own view. */
+let openedFromLink = false;
 let baseLayer: L.TileLayer | null = null;
 let waypointLayer = L.layerGroup();
 let guideLayer = L.layerGroup();
@@ -245,11 +249,44 @@ function readHash(): { sel: Selection; x: number; z: number; zoom: number } | nu
   // A shared link can open straight into follow mode on another screen/PC.
   followName = params.get('follow');
   return {
-    sel: { w: +m[1], d: +m[2], m: +m[3], layer: m[4] },
+    sel: resolveLinkedMap(params, { w: +m[1], d: +m[2], m: +m[3], layer: m[4] }),
     x: +m[5],
     z: +m[6],
     zoom: +m[7],
   };
+}
+
+/** The indexes are positional and shift whenever an upload adds a world or a
+ *  dimension, so a link also names the map (`wid` `wo` `wp` `df` `mid`) and
+ *  that identity wins. An index is kept while its entry still matches; a
+ *  link without identity, or one whose map is gone, keeps its numbers. */
+function resolveLinkedMap(params: URLSearchParams, s: Selection): Selection {
+  const wid = params.get('wid');
+  if (wid !== null) {
+    const wo = params.get('wo') ?? 'user';
+    const wp = params.get('wp');
+    const same = (w: WorldJson) =>
+      w.id === wid && (w.origin ?? 'user') === wo && (w.player ?? null) === wp;
+    const at = state.worlds[s.w];
+    if (!at || !same(at)) {
+      let i = state.worlds.findIndex(same);
+      if (i < 0) i = state.worlds.findIndex((w) => w.id === wid);
+      if (i >= 0) s.w = i;
+    }
+  }
+  const dims = state.worlds[s.w]?.dims ?? [];
+  const df = params.get('df');
+  if (df !== null && dims[s.d]?.folder !== df) {
+    const i = dims.findIndex((d) => d.folder === df);
+    if (i >= 0) s.d = i;
+  }
+  const mws = dims[s.d]?.mws ?? [];
+  const mid = params.get('mid');
+  if (mid !== null && mws[s.m]?.id !== mid) {
+    const i = mws.findIndex((mw) => mw.id === mid);
+    if (i >= 0) s.m = i;
+  }
+  return s;
 }
 
 let hashTimer: number | null = null;
@@ -258,6 +295,7 @@ let hashTimer: number | null = null;
  *  throws past ~100 replaceState calls per 30 s — which, thrown from inside
  *  Leaflet's event dispatch, would abort the tile layers' own moveend work. */
 function writeHash() {
+  if (!mapReady) return; // the welcome card has no view to link to
   if (hashTimer !== null) clearTimeout(hashTimer);
   hashTimer = window.setTimeout(writeHashNow, 250);
 }
@@ -269,6 +307,17 @@ function writeHashNow() {
     c.z
   )}/${map.getZoom()}`;
   const params: string[] = [];
+  // Never the root: for the local user that is a path on the host's disk.
+  const w = currentWorld();
+  if (w) {
+    params.push(`wid=${encodeURIComponent(w.id)}`);
+    if (w.origin && w.origin !== 'user') params.push(`wo=${w.origin}`);
+    if (w.player) params.push(`wp=${encodeURIComponent(w.player)}`);
+    const d = currentDim();
+    if (d) params.push(`df=${encodeURIComponent(d.folder)}`);
+    const mw = d?.mws[sel.m];
+    if (mw) params.push(`mid=${encodeURIComponent(mw.id)}`);
+  }
   if (hlEnabled.size > 0) params.push(`hl=${[...hlEnabled].map(hlHashName).join(',')}`);
   if (hlOverrides.size > 0) {
     const pairs = [...hlOverrides].map(([db, c]) => `${hlHashName(db)}:${c.slice(1)}`);
@@ -351,6 +400,11 @@ function setupMap() {
   // Grabbing the map is the "stop following" gesture (panTo never fires this).
   map.on('dragstart', () => {
     if (followName) setFollow(null);
+  });
+  // A tile that fails may be the first sign the login session is gone (a
+  // tile error carries no status, so ask the server).
+  map.on('layeradd', (e: L.LayerEvent) => {
+    if (e.layer instanceof L.TileLayer) e.layer.on('tileerror', checkSession);
   });
 }
 
@@ -1286,20 +1340,37 @@ let liveConnected = false;
 /** performance.now() of the last message on the socket, heartbeats included. */
 let liveLastRx = 0;
 let liveBackoff = 1000;
-let liveLastSeq = -1;
 let liveEverConnected = false;
 let resyncing = false;
 /** Tile/preview/db events discarded while a state resync was in flight. */
 let resyncDropped = false;
 let animPending = false;
+/** Set once the server has forgotten this browser's login: no more retries. */
+let sessionLost = false;
+let sessionProbing = false;
+/** performance.now() of the last session probe. */
+let sessionProbeAt = -Infinity;
+const SESSION_GONE =
+  'Logged out: the server restarted or the session ended — opening the login page…';
+const LIVE_RECONNECTING = 'live: reconnecting…';
+
+/** The connection problem shown in the status bar, '' when there is none:
+ *  the Players panel, which says it too, is closed by default. */
+function setLiveState(text: string) {
+  const el = $('live-state');
+  el.textContent = text;
+  el.hidden = !text;
+}
 
 function connectLive() {
+  if (sessionLost) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   // Path derived from the page's own, mirroring the tiles' relative URLs:
   // behind a reverse proxy at a subpath, absolute /ws/live misses the mount.
   const base = location.pathname.replace(/[^/]*$/, '');
   const ws = new WebSocket(`${proto}://${location.host}${base}ws/live`);
   liveWs = ws;
+  let opened = false;
   ws.onmessage = (e) => {
     liveLastRx = performance.now();
     try {
@@ -1309,41 +1380,102 @@ function connectLive() {
     }
   };
   ws.onopen = () => {
+    opened = true;
     liveBackoff = 1000;
     liveConnected = true;
     // Starts the silence clock: a stale value from the previous connection
     // would get this socket closed before its hello even arrives.
     liveLastRx = performance.now();
     $('live-status').textContent = '';
+    setLiveState('');
   };
   ws.onclose = () => {
-    liveConnected = false;
-    $('live-status').textContent = 'live: reconnecting…';
-    const delay = liveBackoff * (0.7 + Math.random() * 0.6); // jitter
-    liveBackoff = Math.min(liveBackoff * 2, 15000);
-    setTimeout(connectLive, delay);
+    // A refused upgrade (401) closes exactly like a server that is down;
+    // only a request that can read the status tells them apart.
+    if (!opened) checkSession();
+    liveLost();
   };
+}
+
+/** The socket is gone, closed or abandoned: retry with backoff. */
+function liveLost() {
+  liveConnected = false;
+  if (sessionLost) return;
+  $('live-status').textContent = LIVE_RECONNECTING;
+  setLiveState(LIVE_RECONNECTING);
+  const delay = liveBackoff * (0.7 + Math.random() * 0.6); // jitter
+  liveBackoff = Math.min(liveBackoff * 2, 15000);
+  setTimeout(connectLive, delay);
+}
+
+/** Asks the server whether this browser's login still holds, at most every
+ *  10 s. Only a password-protected server answers 401 — but not the mode this
+ *  page loaded in: the host may have restarted a local server with a
+ *  password, and then no `hello` ever arrives to refresh `state`. */
+function checkSession() {
+  if (sessionLost || sessionProbing) return;
+  const now = performance.now();
+  if (now - sessionProbeAt < 10_000) return;
+  sessionProbeAt = now;
+  sessionProbing = true;
+  fetch('./api/state', { cache: 'no-store' })
+    .then(
+      (res) => {
+        if (res.status === 401) sessionGone();
+      },
+      () => {
+        /* unreachable: the reconnect loop keeps trying */
+      }
+    )
+    .finally(() => {
+      sessionProbing = false;
+    });
+}
+
+/** The server no longer knows this login (it restarted, or the cookie went),
+ *  so retrying can never succeed. Say so, then open the login page with the
+ *  view's #hash, which the login carries back to the map. */
+function sessionGone() {
+  if (sessionLost) return;
+  sessionLost = true;
+  liveWs?.close();
+  $('live-status').textContent = SESSION_GONE;
+  setLiveState(SESSION_GONE);
+  if (hashTimer !== null) {
+    clearTimeout(hashTimer);
+    writeHashNow();
+  }
+  setTimeout(() => location.replace(`login${location.hash}`), 1500);
 }
 
 function handleLiveEvent(ev: LiveEvent) {
   switch (ev.type) {
     case 'hello': {
-      // Anything broadcast while we were disconnected is gone; refresh the
-      // tile layers in place unless the server seq shows nothing was missed.
-      // (Never redraw(): that blanks every visible tile until it refetches.)
-      const needRefresh = liveEverConnected && ev.v !== liveLastSeq;
+      // Anything broadcast while we were disconnected is gone, a `state`
+      // among it perhaps: on every reconnect refetch the world list, then
+      // revalidate the tiles in place (never redraw(): that blanks every
+      // visible tile until it refetches). A server restart, which resets the
+      // seq, takes the same path; its tile validators are seeded per run.
+      const reconnect = liveEverConnected;
       liveEverConnected = true;
-      liveLastSeq = ev.v;
       for (const p of livePlayers.values()) removePlayerVisuals(p);
       livePlayers.clear();
-      for (const pos of ev.players) applyPos(pos, true);
+      // A replayed entry ages from its own report, on the server's clock.
+      const now = ev.now ?? Date.now();
+      for (const pos of ev.players) applyPos(pos, true, Math.max(0, now - pos.t));
       renderPlayerList();
-      if (needRefresh) refreshAllTileLayers(ev.v);
+      if (reconnect) {
+        resyncDropped = true;
+        void resyncState();
+      } else {
+        openRosterIfLive(ev.players, now);
+      }
       break;
     }
     case 'resync':
       // This socket lagged behind the broadcast channel; events were skipped.
-      refreshAllTileLayers(liveLastSeq + 1);
+      resyncDropped = true;
+      void resyncState();
       break;
     case 'hb':
       // Idle keepalive: its receipt already fed liveLastRx in onmessage.
@@ -1352,7 +1484,6 @@ function handleLiveEvent(ev: LiveEvent) {
       applyPos(ev, false);
       break;
     case 'player_removed': {
-      liveLastSeq = ev.v;
       const p = livePlayers.get(ev.player);
       if (p) {
         removePlayerVisuals(p);
@@ -1362,22 +1493,18 @@ function handleLiveEvent(ev: LiveEvent) {
       break;
     }
     case 'tiles':
-      liveLastSeq = ev.v;
       if (resyncing) resyncDropped = true;
       else handleTilesEvent(ev);
       break;
     case 'preview':
-      liveLastSeq = ev.v;
       if (resyncing) resyncDropped = true;
       else handlePreviewEvent(ev);
       break;
     case 'db':
-      liveLastSeq = ev.v;
       if (resyncing) resyncDropped = true;
       else handleDbEvent(ev);
       break;
     case 'state':
-      liveLastSeq = ev.v;
       resyncState();
       break;
   }
@@ -1387,13 +1514,8 @@ function handleLiveEvent(ev: LiveEvent) {
  * Only tiles at the layer's current internal zoom (transient parent/child
  * tiles reload on their own), with all math in URL-space zoom so the nether
  * underlay's zoomOffset works; without `deep` only native (URL z=0) tiles
- * have fresh server stamps. New content is preloaded, then swapped in. */
-function refreshLayerTiles(
-  layer: L.TileLayer,
-  regions: [number, number][] | null,
-  deep: boolean,
-  seq: number
-) {
+ * have fresh server stamps. */
+function refreshLayerTiles(layer: L.TileLayer, regions: [number, number][] | null, deep: boolean) {
   const anyLayer = layer as any;
   const tiles = anyLayer._tiles as Record<string, { coords: any; el: HTMLElement }> | undefined;
   if (!tiles) return;
@@ -1415,14 +1537,55 @@ function refreshLayerTiles(
     }
     const el = t.el as HTMLImageElement;
     if (!el || el.tagName !== 'IMG') continue;
-    const base = anyLayer.getTileUrl(c);
-    const url = `${base}${base.includes('?') ? '&' : '?'}v=${seq}`;
-    const img = new Image();
-    img.onload = () => {
-      el.src = url; // now cached: swaps without blanking
-    };
-    img.src = url;
+    void refreshTile(el, anyLayer.getTileUrl(c));
   }
+}
+
+/** Bumped per tile refresh, so a slow answer never lands over a newer one. */
+let tileRefreshSeq = 0;
+
+/** Revalidates one tile against its ETag and swaps it only when the bytes
+ * changed. The tile keeps its own URL: a cache-busting query downloaded every
+ * unchanged tile in full and left the plain URL's cache entry stale. The new
+ * image is decoded off-screen first, so the swap never blanks the tile. */
+async function refreshTile(el: HTMLImageElement, url: string) {
+  const mine = String(++tileRefreshSeq);
+  el.dataset.refresh = mine;
+  let blob: Blob;
+  let etag: string | null;
+  try {
+    const res = await fetch(url, { cache: 'no-cache' });
+    if (res.status === 401) checkSession();
+    if (!res.ok) return; // keep what is shown, as a failed preload always did
+    etag = res.headers.get('ETag');
+    if (etag !== null && etag === el.dataset.etag) return;
+    blob = await res.blob();
+  } catch {
+    return; // server unreachable: keep what is shown
+  }
+  if (el.dataset.refresh !== mine) return;
+  const src = URL.createObjectURL(blob);
+  const img = new Image();
+  img.onload = () => {
+    if (el.dataset.refresh !== mine) {
+      URL.revokeObjectURL(src);
+      return;
+    }
+    // Revoked once the tile itself has it. Not el.onload: Leaflet listens on
+    // the tile's load event to finish its own bookkeeping.
+    const done = new AbortController();
+    const release = () => {
+      URL.revokeObjectURL(src);
+      done.abort();
+    };
+    el.addEventListener('load', release, { signal: done.signal });
+    el.addEventListener('error', release, { signal: done.signal });
+    el.src = src;
+    if (etag !== null) el.dataset.etag = etag;
+    else delete el.dataset.etag;
+  };
+  img.onerror = () => URL.revokeObjectURL(src);
+  img.src = src;
 }
 
 function handleTilesEvent(ev: TilesEvent) {
@@ -1430,16 +1593,16 @@ function handleTilesEvent(ev: TilesEvent) {
   // tree), so its refresh must run before the current-world filter.
   const f = ingestOverlayFrom;
   if (ingestOverlay && f && ev.w === f.w && ev.d === f.d && ev.m === f.m && ev.layer === f.layer) {
-    refreshLayerTiles(ingestOverlay, ev.regions, ev.deep, ev.v);
+    refreshLayerTiles(ingestOverlay, ev.regions, ev.deep);
   }
   if (ev.w !== sel.w) return;
   if (baseLayer && ev.d === sel.d && ev.m === sel.m && ev.layer === sel.layer) {
-    refreshLayerTiles(baseLayer, ev.regions, ev.deep, ev.v);
+    refreshLayerTiles(baseLayer, ev.regions, ev.deep);
   }
   if (netherUnderlay && ev.layer === 'surface') {
     const netherIdx = currentWorld()?.dims.findIndex((d) => d.dimType === 'the_nether') ?? -1;
     if (netherIdx >= 0 && ev.d === netherIdx && ev.m === netherMwIdx(netherIdx)) {
-      refreshLayerTiles(netherUnderlay, ev.regions, ev.deep, ev.v);
+      refreshLayerTiles(netherUnderlay, ev.regions, ev.deep);
     }
   }
 }
@@ -1454,23 +1617,23 @@ function handleDbEvent(ev: DbEvent) {
     if (src.w !== ev.w) continue;
     const layer = hlLayers.get(hlKey(src.w, src.d, ev.db));
     // Highlight stamps are mtime-based, fresh at every zoom.
-    if (layer) refreshLayerTiles(layer, null, true, ev.v);
+    if (layer) refreshLayerTiles(layer, null, true);
   }
 }
 
 function handlePreviewEvent(ev: PreviewEvent) {
   if (previewLayer && ev.dim === previewDim) {
-    refreshLayerTiles(previewLayer, ev.regions, true, ev.v);
+    refreshLayerTiles(previewLayer, ev.regions, true);
   }
 }
 
 /** Refreshes every loaded tile of every layer in place (preload, then swap) —
  * the recovery path after missed broadcasts. redraw() would blank the map. */
-function refreshAllTileLayers(seq: number) {
+function refreshAllTileLayers() {
   for (const layer of [baseLayer, netherUnderlay, ingestOverlay, previewLayer]) {
-    if (layer) refreshLayerTiles(layer, null, true, seq);
+    if (layer) refreshLayerTiles(layer, null, true);
   }
-  for (const l of hlLayers.values()) refreshLayerTiles(l, null, true, seq);
+  for (const l of hlLayers.values()) refreshLayerTiles(l, null, true);
 }
 
 /** The server rescanned its roots: world/dim/mw indices are re-dealt, so
@@ -1500,8 +1663,10 @@ async function resyncState() {
     const oldDim = currentDim()?.folder;
     const oldMw = currentDim()?.mws[sel.m]?.id;
     state = await fetchState();
-    if (state.worlds.length === 0) {
-      location.reload();
+    if (state.worlds.length === 0 || !mapReady) {
+      // The last map went away, or the first one arrived on the welcome
+      // card (a friend's first upload into an empty server): start over.
+      if (state.worlds.length > 0 || mapReady) location.reload();
       return;
     }
     let wi = state.worlds.findIndex((w) => w.id === oldWorld && w.root === oldRoot);
@@ -1528,24 +1693,27 @@ async function resyncState() {
     await refreshRootsUi();
   } catch (e) {
     console.warn('state resync failed', e);
+    checkSession();
   } finally {
     resyncing = false;
     if (resyncDropped) {
       resyncDropped = false;
-      // Their seqs were already recorded, so the next hello comparison can't
-      // catch the loss — refresh in place exactly like a lagged reconnect.
-      refreshAllTileLayers(liveLastSeq);
+      refreshAllTileLayers();
     }
-  }
-  if (resyncAgain) {
-    resyncAgain = false;
-    void resyncState();
+    // Here, not after the try: the welcome card's early return must not
+    // drop a rescan that landed during its fetch.
+    if (resyncAgain) {
+      resyncAgain = false;
+      void resyncState();
+    }
   }
 }
 
 // ------------------------------------------------------------ live players --
 
-function applyPos(ev: PosEvent, initial: boolean) {
+/** `ageMs`: how long before now the server received this report — non-zero
+ *  only for the roster a `hello` replays. */
+function applyPos(ev: PosEvent, initial: boolean, ageMs = 0) {
   const nowP = performance.now();
   let p = livePlayers.get(ev.player);
   if (!p) {
@@ -1557,7 +1725,7 @@ function applyPos(ev: PosEvent, initial: boolean) {
       z: ev.z,
       yaw: ev.yaw,
       t: ev.t,
-      rxAt: nowP,
+      rxAt: nowP - ageMs,
       marker: null,
       trailLine: null,
       trail: [],
@@ -1600,7 +1768,8 @@ function applyPos(ev: PosEvent, initial: boolean) {
   updatePlayerVisuals(p);
   renderPlayerList();
   scheduleAnim();
-  if (p.name === followName) followPan(p, initial);
+  // A replayed roster is not a fresh follow: recentre, keep the user's zoom.
+  if (p.name === followName) followPan(p, initial ? 'recentre' : 'pan');
 }
 
 function displayedPos(p: LivePlayer, nowP: number): { x: number; z: number } {
@@ -1717,16 +1886,71 @@ function dimBadge(dimKey: string): { label: string; cls: string } {
   return { label: d.slice(0, 6), cls: 'custom' };
 }
 
+/** One roster row's live parts. Rows are kept and updated in place: a list
+ *  rebuilt on every position report replaces the button under the pointer
+ *  between press and release, and the browser then fires no click at all. */
+interface PlayerRow {
+  li: HTMLLIElement;
+  badge: HTMLSpanElement;
+  coords: HTMLSpanElement;
+  age: HTMLSpanElement;
+  follow: HTMLButtonElement;
+}
+
+const playerRows = new Map<string, PlayerRow>();
+
+/** Assigns only on change, so an unchanged node is left alone. */
+function setText(el: HTMLElement, text: string) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function playerRow(name: string): PlayerRow {
+  const li = document.createElement('li');
+  const badge = document.createElement('span');
+  const label = document.createElement('span');
+  label.textContent = name;
+  const coords = document.createElement('span');
+  coords.className = 'coords';
+  const age = document.createElement('span');
+  age.className = 'age';
+  const follow = document.createElement('button');
+  follow.className = 'pl-btn';
+  follow.textContent = '◎';
+  follow.onclick = (e) => {
+    e.stopPropagation();
+    setFollow(followName === name ? null : name);
+  };
+  li.append(badge, label, coords, age, follow);
+  // The server refuses DELETE /api/players to anyone but the local user.
+  if (state.toolsEnabled) {
+    const del = document.createElement('button');
+    del.className = 'pl-btn';
+    del.textContent = '×';
+    del.title = `Remove ${name}'s marker everywhere (returns if the account reports again)`;
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      try {
+        await removePlayer(name);
+      } catch (err) {
+        $('live-status').textContent = String(err);
+      }
+    };
+    li.append(del);
+  }
+  li.onclick = () => {
+    const p = livePlayers.get(name);
+    if (p) jumpToPlayer(p);
+  };
+  return { li, badge, coords, age, follow };
+}
+
 function renderPlayerList() {
   const list = $('player-list');
-  // Rebuilt every live tick: the user's scroll position must survive it.
-  const scroll = list.scrollTop;
-  list.innerHTML = '';
   const players = [...livePlayers.values()].sort((a, b) => a.name.localeCompare(b.name));
   if (!liveConnected) {
     // The ticks keep calling in here while the socket is down; a roster
-    // count must not clobber the reconnect notice onclose wrote.
-    $('live-status').textContent = 'live: reconnecting…';
+    // count must not clobber the notice liveLost or sessionGone wrote.
+    $('live-status').textContent = sessionLost ? SESSION_GONE : LIVE_RECONNECTING;
   } else if (players.length === 0) {
     $('live-status').textContent = followName
       ? `waiting for ${followName}…`
@@ -1738,56 +1962,43 @@ function renderPlayerList() {
         : `waiting for ${followName}…`
       : '';
   }
-  if (players.length === 0) return;
+  for (const [name, row] of playerRows) {
+    if (livePlayers.has(name)) continue;
+    row.li.remove();
+    playerRows.delete(name);
+  }
   const nowP = performance.now();
-  for (const p of players) {
-    const li = document.createElement('li');
+  players.forEach((p, i) => {
+    let row = playerRows.get(p.name);
+    if (!row) {
+      row = playerRow(p.name);
+      playerRows.set(p.name, row);
+    }
+    // Moves a row only when it is out of place, which a sorted list of
+    // unchanged membership never is.
+    const at = list.children[i] ?? null;
+    if (at !== row.li) list.insertBefore(row.li, at);
     const age = Math.max(0, nowP - p.rxAt) / 1000;
     const badge = dimBadge(p.dim);
-    const b = document.createElement('span');
-    b.className = `dim-badge ${badge.cls}`;
-    b.textContent = badge.label;
-    const name = document.createElement('span');
-    name.textContent = p.name;
-    const coords = document.createElement('span');
-    coords.className = 'coords';
-    coords.textContent = `${Math.round(p.x)}, ${Math.round(p.z)}`;
-    const ageEl = document.createElement('span');
-    ageEl.className = 'age';
-    ageEl.textContent = age > 30 ? 'offline' : `${Math.round(age)}s`;
+    const badgeClass = `dim-badge ${badge.cls}`;
+    if (row.badge.className !== badgeClass) row.badge.className = badgeClass;
+    setText(row.badge, badge.label);
+    setText(row.coords, `${Math.round(p.x)}, ${Math.round(p.z)}`);
+    setText(row.age, age > 30 ? 'offline' : `${Math.round(age)}s`);
     const following = p.name === followName;
-    const follow = document.createElement('button');
-    follow.className = 'pl-btn' + (following ? ' active' : '');
-    follow.textContent = '◎';
-    follow.title = following
+    row.follow.classList.toggle('active', following);
+    const followTitle = following
       ? `Stop following ${p.name}`
       : `Follow ${p.name} — the map pans with them (and the permalink carries it)`;
-    follow.onclick = (e) => {
-      e.stopPropagation();
-      setFollow(following ? null : p.name);
-    };
-    const del = document.createElement('button');
-    del.className = 'pl-btn';
-    del.textContent = '×';
-    del.title = `Remove ${p.name}'s marker everywhere (returns if the account reports again)`;
-    del.onclick = async (e) => {
-      e.stopPropagation();
-      try {
-        await removePlayer(p.name);
-      } catch (err) {
-        $('live-status').textContent = String(err);
-      }
-    };
-    li.append(b, name, coords, ageEl, follow, del);
-    li.classList.toggle('stale', age > 30);
-    li.classList.toggle('following', following);
-    li.title =
+    if (row.follow.title !== followTitle) row.follow.title = followTitle;
+    row.li.classList.toggle('stale', age > 30);
+    row.li.classList.toggle('following', following);
+    const title =
       `${p.name} · ${p.dim} · ${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)}` +
       (dimKeyMatchesCurrent(p.dim) ? '' : ' — click to switch dimension');
-    li.onclick = () => jumpToPlayer(p);
-    list.appendChild(li);
-  }
-  list.scrollTop = scroll;
+    if (row.li.title !== title) row.li.title = title;
+  });
+  updateTokenStatus();
 }
 
 /** Switches the current world's view to the dimension a player is in.
@@ -1820,18 +2031,22 @@ function jumpToPlayer(p: LivePlayer) {
 function setFollow(name: string | null) {
   followName = name;
   const p = name ? livePlayers.get(name) : undefined;
-  if (p) followPan(p, true);
+  if (p) followPan(p, 'jump');
   renderPlayerList();
   writeHash();
 }
 
 /** One follow step: hop dimensions with the player, keep them centered. The
- *  zoom is the user's; only a fresh follow (`jump`) pulls it to readable. */
-function followPan(p: LivePlayer, jump = false) {
+ *  zoom is the user's; only a fresh follow (`jump`) pulls it to readable.
+ *  `recentre` snaps without the animated pan, which would sweep across
+ *  whatever distance piled up while the socket was down. */
+function followPan(p: LivePlayer, step: 'jump' | 'recentre' | 'pan') {
   if (p.name !== followName) return;
   if (!switchToDim(p.dim)) return; // no map data there; keep the last view
-  if (jump) {
+  if (step === 'jump') {
     map.setView(toLatLng(p.x, p.z), Math.max(map.getZoom(), 0));
+  } else if (step === 'recentre') {
+    map.setView(toLatLng(p.x, p.z), map.getZoom());
   } else {
     // Positions land ~1/s and each pan restarts mid-flight; a linear ease
     // over the full gap chains consecutive pans without rubber-banding.
@@ -1839,13 +2054,31 @@ function followPan(p: LivePlayer, jump = false) {
   }
 }
 
+/** A first visit without a link opens at spawn, likely far from anyone
+ *  mapping: when someone reported in the last 30 s, open the roster, whose
+ *  rows jump to them. Never against this browser's own saved choice. */
+function openRosterIfLive(players: PosEvent[], now: number) {
+  if (openedFromLink || !players.some((p) => now - p.t <= 30_000)) return;
+  try {
+    if (localStorage.getItem('xt-panel-panel-players') !== null) return;
+  } catch {
+    return; // storage unavailable: keep the default
+  }
+  setPanelOpen('panel-players', true);
+}
+
 /** Roster ages, marker staleness, trail decay, and the dead-socket watchdog. */
 function tickLive() {
   // The server heartbeats idle sockets every 25 s, so a minute of silence on
   // an "open" socket means the path is dead in a way no close event reported
-  // (NAT/proxy drop). Closing it hands recovery to the backoff reconnect.
+  // (NAT/proxy drop). Abandon it rather than wait on close(): over a dead path
+  // the close event only comes after the browser's own handshake timeout.
   if (liveConnected && liveWs && performance.now() - liveLastRx > 60_000) {
-    liveWs.close();
+    const dead = liveWs;
+    dead.onclose = null;
+    dead.onmessage = null;
+    dead.close();
+    liveLost();
   }
   renderPlayerList();
   const nowP = performance.now();
@@ -1925,8 +2158,68 @@ function setupRoots() {
 
 // -------------------------------------------------------------- live share --
 
+/** The page was opened through a loopback address, which on a friend's
+ *  machine points at the friend's own computer. */
+function onLoopback(): boolean {
+  const h = location.hostname;
+  return h === 'localhost' || h === '[::1]' || /^127\./.test(h);
+}
+
+/** The address a friend has to type, and what the host has to know about
+ *  it. Whatever non-loopback name this browser reached the server by works
+ *  for others too (a LAN address, a VPN name, a proxy's domain). */
+function shareAddress(): { url: string; forFriends: boolean; note: string } {
+  const here = location.origin;
+  if (!onLoopback()) return { url: here, forFriends: true, note: '' };
+  const restart = '<code>xaerotools serve --lan --password-file &lt;file&gt;</code>';
+  if (state.lan) {
+    if (state.lanUrl) {
+      return {
+        url: state.lanUrl,
+        forFriends: true,
+        note:
+          'That is this computer on your network (Wi-Fi/LAN). Over Tailscale, give the ' +
+          'address <code>tailscale ip -4</code> prints instead, same port.',
+      };
+    }
+    const port = location.port ? `:${escapeHtml(location.port)}` : '';
+    return {
+      url: here,
+      forFriends: false,
+      note:
+        "Could not find this computer's network address — friends use " +
+        `http://&lt;its LAN IP&gt;${port} (<code>ipconfig</code> or <code>ip addr</code> shows it).`,
+    };
+  }
+  if (state.toolsEnabled) {
+    return {
+      url: here,
+      forFriends: false,
+      note:
+        'Friends cannot connect yet: this server only listens on this computer. Restart ' +
+        `it with ${restart} (the file holds the password friends type to open the map) ` +
+        'and this panel shows the address to give them. Tokens made here keep working ' +
+        'after that restart; the addon on this computer needs none.',
+    };
+  }
+  return {
+    url: here,
+    forFriends: false,
+    note:
+      "This server only listens on this computer: friends connect through your reverse proxy's " +
+      `address, or restart it with ${restart}.`,
+  };
+}
+
 async function refreshShareUi() {
-  ($('share-url') as HTMLInputElement).value = window.location.origin;
+  const share = shareAddress();
+  ($('share-url') as HTMLInputElement).value = share.url;
+  $('share-url-label').textContent = share.forFriends
+    ? 'Address for friends (paste into the companion addon)'
+    : 'Address on this computer only';
+  const note = $('share-reach-note');
+  note.innerHTML = share.note;
+  note.hidden = !share.note;
   $('share-ingest-dir').textContent = state.ingestDir
     ? `Uploads land in ${state.ingestDir} — a backup per player plus the merged map, all shown as extra roots.`
     : '';
@@ -1940,9 +2233,14 @@ async function refreshShareUi() {
   }
 }
 
+/** Each listed token's "is it working" line, by player; updateTokenStatus
+ *  rewrites them in place. */
+const tokenStatus = new Map<string, HTMLElement>();
+
 function renderTokens(tokens: TokenJson[]) {
   const list = $('token-list');
   list.innerHTML = '';
+  tokenStatus.clear();
   for (const t of tokens) {
     const li = document.createElement('li');
     const name = document.createElement('span');
@@ -1950,7 +2248,10 @@ function renderTokens(tokens: TokenJson[]) {
     name.title = `token ${t.prefix}…, created ${
       t.createdMs ? new Date(t.createdMs).toLocaleDateString() : 'unknown'
     }`;
-    li.appendChild(name);
+    const seen = document.createElement('span');
+    seen.className = 'token-seen';
+    tokenStatus.set(t.player, seen);
+    li.append(name, seen);
     const del = document.createElement('button');
     del.textContent = '×';
     del.title = `Revoke ${t.player}'s token (stops working within a second)`;
@@ -1966,6 +2267,33 @@ function renderTokens(tokens: TokenJson[]) {
     li.appendChild(del);
     list.appendChild(li);
   }
+  updateTokenStatus();
+}
+
+/** Whether each token's player is reporting, from the live roster, which
+ *  keeps every account that reported since the server started. */
+function updateTokenStatus() {
+  const nowP = performance.now();
+  for (const [player, el] of tokenStatus) {
+    const p = livePlayers.get(player);
+    const age = p ? Math.max(0, nowP - p.rxAt) / 1000 : Infinity;
+    setText(
+      el,
+      !p
+        ? 'not seen since the server started'
+        : age <= 30
+          ? 'live now'
+          : `last seen ${agoText(age)} ago`
+    );
+    el.classList.toggle('live', age <= 30);
+  }
+}
+
+function agoText(sec: number): string {
+  if (sec < 90) return `${Math.round(sec)} s`;
+  if (sec < 90 * 60) return `${Math.round(sec / 60)} min`;
+  if (sec < 36 * 3600) return `${Math.round(sec / 3600)} h`;
+  return `${Math.round(sec / 86400)} d`;
 }
 
 function setupShare() {
@@ -2797,30 +3125,52 @@ function setupTools() {
   }
 }
 
+/** The world a visitor without a link lands on: the one the group uploads
+ *  into, not whichever world sorts first. The host's own copy of that world
+ *  comes first (the live uploads overlay draws on top of it), then the merged
+ *  upload tree itself. */
+function defaultWorld(): number {
+  const merged = state.worlds.filter((w) => w.origin === 'ingestMerged');
+  const own = state.worlds.findIndex(
+    (w) =>
+      (w.origin ?? 'user') === 'user' &&
+      merged.some((m) => m.id === w.id || worldKey(m.id) === worldKey(w.id))
+  );
+  if (own >= 0) return own;
+  const shared = state.worlds.findIndex((w) => w.origin === 'ingestMerged');
+  return shared >= 0 ? shared : 0;
+}
+
 /** First run, nothing found: a folder picker in the page, because the person
- *  double-clicking the binary cannot be sent back to a terminal for --root. */
+ *  double-clicking the binary cannot be sent back to a terminal for --root.
+ *  It covers the map only: the toolbar stays, so the Share panel can bring
+ *  friends in, and the page turns into the map when their first upload lands. */
 function renderWelcome() {
   const card = document.createElement('div');
   card.className = 'welcome';
   const inner = document.createElement('div');
   inner.className = 'welcome-card';
+  card.appendChild(inner);
+  document.body.appendChild(card);
+  if (!state.toolsEnabled) {
+    inner.innerHTML = `
+      <h1>XaeroTools</h1>
+      <p>No maps on this server yet. This page turns into the map by itself as soon
+      as the host adds a map folder or a companion addon uploads its first region —
+      <b>Share</b> (top left) says how to connect yours.</p>`;
+    return;
+  }
   inner.innerHTML = `
     <h1>XaeroTools</h1>
     <p>No Xaero's World Map data found on this computer yet.</p>`;
-  card.appendChild(inner);
-  document.body.replaceChildren(card);
-  if (!state.toolsEnabled) {
-    inner.insertAdjacentHTML(
-      'beforeend',
-      `<p>The host has not added any map folders yet — ask them to add one.</p>`
-    );
-    return;
-  }
   inner.insertAdjacentHTML(
     'beforeend',
     `
     <p>Pick the folder your maps live in — a <code>.minecraft</code> folder, a
     launcher instance, or any backup copy. Folders are only read, never changed.</p>
+    <p>Or let friends fill it: <b>Share</b> (top left) gives the address and a token
+    for each friend's companion addon, and this page turns into the map by itself
+    when the first region arrives.</p>
     <div class="welcome-row">
       <input id="welcome-path" placeholder="path to .minecraft (or a backup folder)" spellcheck="false">
       <button id="welcome-add">Add folder</button>
@@ -2886,15 +3236,27 @@ function renderWelcome() {
 async function boot() {
   state = await fetchState();
   if (state.worlds.length === 0) {
+    // No map to show, but the live link and the Share panel still matter:
+    // the first upload is what brings the map (resyncState reloads).
+    initPanels();
+    for (const id of ['panel-world', 'panel-display', 'hl-panel', 'panel-goto', 'panel-wp']) {
+      setPanelAvailable(id, false);
+    }
     renderWelcome();
+    setupTools();
+    setupShare();
+    connectLive();
+    setInterval(tickLive, 5000);
     return;
   }
   // Before readHash: a link's colours are the sharper intent and win over
   // whatever this browser remembered.
   loadHlPrefs();
   setupMap();
+  mapReady = true;
   initPanels();
   const fromHash = readHash();
+  openedFromLink = fromHash !== null;
   // View and roof choice are settled before the first layer build: building
   // at the default view first would fire a burst of spawn-tile requests
   // (the most expensive renders there are) that the setView then abandons,
@@ -2903,6 +3265,8 @@ async function boot() {
   if (fromHash) {
     sel = fromHash.sel;
     map.setView(toLatLng(fromHash.x, fromHash.z), fromHash.zoom);
+  } else {
+    sel.w = defaultWorld();
   }
   const roofCb = $('toggle-roof') as HTMLInputElement;
   if (!roofCb.checked && localStorage.getItem('xt-roof') === '1') roofCb.checked = true;

@@ -4,10 +4,10 @@ on:
   push:
     tags: ["v*"]
 
+# Read-only by default; each job below asks for exactly what it uses, so the
+# test job (third-party actions, every build script) cannot publish or attest.
 permissions:
-  contents: write
-  id-token: write # build provenance attestations
-  attestations: write
+  contents: read
 
 jobs:
   test:
@@ -26,6 +26,10 @@ jobs:
 
   build:
     needs: test
+    permissions:
+      contents: read
+      id-token: write # build provenance attestations
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +65,8 @@ jobs:
           targets: ${{ matrix.target }}
       - if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release -p xaerotools --target ${{ matrix.target }}
+      # --locked: the release is built from the committed Cargo.lock or not at all.
+      - run: cargo build --release --locked -p xaerotools --target ${{ matrix.target }}
       # 7z is what the windows runner zips with, but 7z-built zips drop the
       # unix executable bit — a mac or linux zip made that way would ship an
       # un-runnable binary, so those runners use zip -r.
@@ -99,6 +104,8 @@ jobs:
   # each creating a release for the same tag race into duplicates.
   release:
     needs: build
+    permissions:
+      contents: write # create the release and upload its assets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

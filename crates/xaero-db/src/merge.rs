@@ -15,7 +15,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::{
-    attach_uri, highlight_semantics, is_migration_leftover, quote_ident, HighlightSemantics,
+    attach_readonly, highlight_semantics, is_migration_leftover, quote_ident, HighlightSemantics,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -33,6 +33,9 @@ pub struct DbMergeReport {
     pub sources: Vec<String>,
     pub tables: Vec<TableMergeReport>,
     pub applied: bool,
+    /// Which row an overlap keeps: `"oldest"` (first-seen times), `"tallest"`
+    /// (LavaColumns heights) or `"base"` (drawings: the destination's row).
+    pub overlap_rule: &'static str,
 }
 
 /// Maps a source table name to its canonical (v1/v2) name.
@@ -173,17 +176,18 @@ pub fn normalize_to_v2(conn: &Connection) -> Result<(), String> {
     }
 }
 
-/// The value semantics of a merge, inferred from the file names involved: an
-/// `-o out.db` destination carries no hint, so a LavaColumns source is enough
-/// to make the whole merge height-valued.
-fn merge_semantics(dest: &Path, sources: &[&Path]) -> HighlightSemantics {
+/// The value semantics of a merge, inferred from the names of every file
+/// involved: an `-o out.db` destination or a source someone renamed carries no
+/// hint, so one LavaColumns name among them is enough to make the whole merge
+/// height-valued.
+fn merge_semantics(files: &[&Path]) -> HighlightSemantics {
     let name = |p: &Path| {
         p.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    std::iter::once(dest)
-        .chain(sources.iter().copied())
+    files
+        .iter()
         .map(|p| highlight_semantics(&name(p)))
         .find(|s| s.prefers_max())
         .unwrap_or(HighlightSemantics::Timestamp)
@@ -195,7 +199,61 @@ fn merge_semantics(dest: &Path, sources: &[&Path]) -> HighlightSemantics {
 /// The conflict rule follows the DBs' value semantics, inferred from the file
 /// names; use [`merge_into_with`] to state them explicitly.
 pub fn merge_into(dest: &Path, sources: &[&Path], apply: bool) -> Result<DbMergeReport, String> {
-    merge_into_with(dest, sources, apply, merge_semantics(dest, sources))
+    let files: Vec<&Path> = std::iter::once(dest)
+        .chain(sources.iter().copied())
+        .collect();
+    merge_into_with(dest, sources, apply, merge_semantics(&files))
+}
+
+/// What `db-merge` and the Tools tab do: merge `sources` into `base`, or —
+/// given `out` — into a copy of it, leaving `base` as it was. A dry run counts
+/// against `base` in place and writes nothing.
+///
+/// The merger and the overlap rule are chosen from the names of all the files
+/// involved, `base` included: with `out` the destination is called whatever
+/// the user typed, and that name says nothing about what the data is.
+pub fn merge_databases(
+    base: &Path,
+    sources: &[&Path],
+    out: Option<&Path>,
+    apply: bool,
+) -> Result<DbMergeReport, String> {
+    let dest = match out {
+        Some(out) if apply => {
+            if out.exists() {
+                return Err(format!("output {} already exists", out.display()));
+            }
+            crate::snapshot_db(base, out)?;
+            out
+        }
+        _ => base,
+    };
+    // The names say which database this is. OUT's counts in a dry run too,
+    // or the preview could pick another rule, or merger, than Apply does.
+    let named: Vec<&Path> = [Some(base), Some(dest), out]
+        .into_iter()
+        .flatten()
+        .collect();
+    let is_drawing = named.iter().any(|p| {
+        p.file_name()
+            .is_some_and(|n| crate::drawing::is_drawing_db(&n.to_string_lossy()))
+    });
+    let merged = if is_drawing {
+        crate::drawing::merge_into(dest, sources, apply).map(DbMergeReport::from)
+    } else {
+        let files: Vec<&Path> = named
+            .iter()
+            .copied()
+            .chain(sources.iter().copied())
+            .collect();
+        merge_into_with(dest, sources, apply, merge_semantics(&files))
+    };
+    if merged.is_err() && apply && out.is_some() {
+        // The copy is ours and the merge into it stopped part-way. Left
+        // behind, it would also stop the next attempt at "already exists".
+        let _ = crate::remove_db_files(dest);
+    }
+    merged
 }
 
 /// [`merge_into`] with the value semantics given rather than inferred.
@@ -217,15 +275,10 @@ pub fn merge_into_with(
                 | rusqlite::OpenFlags::SQLITE_OPEN_URI
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
+        .map_err(|er| format!("open {}: {er}", dest.display()))?
     } else {
-        Connection::open_with_flags(
-            dest,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    }
-    .map_err(|er| format!("open {}: {er}", dest.display()))?;
+        crate::open_dry_run(dest)?
+    };
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(e)?;
     if apply {
@@ -238,15 +291,17 @@ pub fn merge_into_with(
         dest: dest.display().to_string(),
         sources: sources.iter().map(|s| s.display().to_string()).collect(),
         applied: apply,
+        overlap_rule: if semantics.prefers_max() {
+            "tallest"
+        } else {
+            "oldest"
+        },
         ..Default::default()
     };
 
     for (i, source) in sources.iter().enumerate() {
         let alias = format!("src{i}");
-        // Read-only URI attach: sources are never written.
-        let uri = attach_uri(source);
-        conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
-            .map_err(|er| format!("attach {}: {er}", source.display()))?;
+        attach_readonly(&conn, source, &alias)?;
 
         // Enumerate source highlight tables.
         let mut src_tables: Vec<String> = Vec::new();
@@ -649,6 +704,122 @@ mod tests {
             )
             .unwrap();
         assert_eq!(t, 3, "oldest foundTime still wins for timestamps");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `-o` gives the destination a name of the user's choosing and a friend's
+    /// file arrives renamed: the base is then the only file still called what
+    /// it is, and the rule has to follow it.
+    #[test]
+    fn merging_into_a_copy_follows_the_base_name() {
+        let dir = std::env::temp_dir().join(format!("xt-dbcopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("XaeroPlusLavaColumns.db");
+        let src = dir.join("lava-from-bob.db");
+        let out = dir.join("Merged.db");
+        mk_db(&base, 2, &[("minecraft:the_nether", 1, 1, 3)]);
+        mk_db(&src, 2, &[("minecraft:the_nether", 1, 1, 40)]);
+        let height = |p: &Path| -> i64 {
+            Connection::open(p)
+                .unwrap()
+                .query_row(
+                    "SELECT foundTime FROM \"minecraft:the_nether\" WHERE x=1 AND z=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        let dry = merge_databases(&base, &[&src], Some(&out), false).unwrap();
+        assert_eq!(dry.overlap_rule, "tallest");
+        assert!(!out.exists(), "a dry run writes nothing");
+
+        let report = merge_databases(&base, &[&src], Some(&out), true).unwrap();
+        assert_eq!(report.overlap_rule, "tallest");
+        assert_eq!(height(&out), 40, "tallest lava column wins in the copy too");
+        assert_eq!(height(&base), 3, "the base is left as it was");
+
+        // A second run must not write over what the first one produced.
+        let err = merge_databases(&base, &[&src], Some(&out), true).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(height(&out), 40);
+
+        // Timestamps keep oldest-wins and say so.
+        let base = dir.join("XaeroPlusNewChunks.db");
+        mk_db(&base, 2, &[("minecraft:the_nether", 1, 1, 3)]);
+        let out = dir.join("MergedChunks.db");
+        let report = merge_databases(&base, &[&src], Some(&out), true).unwrap();
+        assert_eq!(report.overlap_rule, "oldest");
+        assert_eq!(height(&out), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Renamed inputs merged into a properly named output: OUT's name is the
+    /// only hint, and the preview has to read it just as Apply does.
+    #[test]
+    fn the_output_name_counts_in_a_dry_run_too() {
+        let dir = std::env::temp_dir().join(format!("xt-dbname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("lava-mine.db");
+        let src = dir.join("lava-bob.db");
+        let out = dir.join("XaeroPlusLavaColumns.db");
+        mk_db(&base, 2, &[("minecraft:the_nether", 1, 1, 3)]);
+        mk_db(&src, 2, &[("minecraft:the_nether", 1, 1, 40)]);
+        let dry = merge_databases(&base, &[&src], Some(&out), false).unwrap();
+        assert_eq!(dry.overlap_rule, "tallest");
+        let report = merge_databases(&base, &[&src], Some(&out), true).unwrap();
+        assert_eq!(report.overlap_rule, "tallest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged page still opens; only SQLite's own check finds it.
+    #[test]
+    fn is_intact_finds_a_damaged_page() {
+        let dir = std::env::temp_dir().join(format!("xt-intact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("XaeroPlusNewChunks.db");
+        let rows: Vec<(&str, i32, i32, i64)> = (0..2000)
+            .map(|i| ("minecraft:overworld", i, -i, 10))
+            .collect();
+        mk_db(&db, 2, &rows);
+        assert!(crate::is_intact(&db));
+        let mut bytes = std::fs::read(&db).unwrap();
+        let len = bytes.len();
+        assert!(len >= 3 * 4096, "needs pages past the schema: {len}");
+        bytes[len - 4096..].fill(0xFF);
+        std::fs::write(&db, &bytes).unwrap();
+        assert!(
+            crate::open_readonly(&db).is_ok(),
+            "the damage is past what opening reads"
+        );
+        assert!(!crate::is_intact(&db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_merge_into_a_copy_leaves_no_output() {
+        let dir = std::env::temp_dir().join(format!("xt-dbcopyfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("XaeroPlusNewChunks.db");
+        let src = dir.join("not-a-database.db");
+        let out = dir.join("Merged.db");
+        mk_db(&base, 2, &[("minecraft:overworld", 1, 1, 10)]);
+        std::fs::write(&src, vec![0x5Au8; 4096]).unwrap();
+        let err = merge_databases(&base, &[&src], Some(&out), true).unwrap_err();
+        assert!(err.contains("not-a-database.db"), "{err}");
+        assert!(
+            !out.exists(),
+            "the copy of the base must not be left behind"
+        );
+        // With the source repaired, the same command now goes through.
+        std::fs::remove_file(&src).unwrap();
+        mk_db(&src, 2, &[("minecraft:overworld", 2, 2, 20)]);
+        merge_databases(&base, &[&src], Some(&out), true).unwrap();
+        assert!(out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

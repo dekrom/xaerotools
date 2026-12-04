@@ -12,7 +12,7 @@ mod import_zvcr;
 mod render;
 mod stats;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use xaero_core::render::{ColorTable, RenderOpts};
 
@@ -53,9 +53,10 @@ fn print_help() {
         "  xaerotools                    open your maps in the browser (auto-detects .minecraft)"
     );
     eprintln!("  xaerotools serve [--root PATH]... [--port N] [--open]");
-    eprintln!("                   [--lan --password PW] [--vault PATH] [--atlas-dir PATH]");
+    eprintln!("                   [--lan] [--password PW | --password-file PATH]");
+    eprintln!("                   [--vault PATH] [--atlas-dir PATH]");
     eprintln!("                   [--config PATH] [--ingest-dir PATH] [--ingest-no-caves]");
-    eprintln!("                   [--ingest-require-token]");
+    eprintln!("                   [--ingest-require-token] [--ingest-alias FROM=TO]...");
     eprintln!("                   [--live-poll]");
     eprintln!("  xaerotools render --bbox x1,z1,x2,z2 | --all  -o out.png");
     eprintln!("                   [--root PATH]... [--world W] [--dim D] [--mw MW]");
@@ -65,7 +66,7 @@ fn print_help() {
     eprintln!("                   [--no-dbs] [--json]");
     eprintln!("  xaerotools doctor [--root PATH]... [--world W] [--sample N | --full] [--json]");
     eprintln!("  xaerotools merge <A> <B> -o OUT [--apply] [--prefer mtime|a|b] [--resume]");
-    eprintln!("                   [--server NAME]... [--alias X=Y]... [--yes] [--json]");
+    eprintln!("                   [--compat] [--server NAME]... [--alias X=Y]... [--yes] [--json]");
     eprintln!("  xaerotools db-merge <BASE.db> <SRC.db>... [-o OUT.db] [--apply] [--json]");
     eprintln!("  xaerotools import-anvil --src DIR... -o OUT_ROOT [--dim D] [--world W] [--mw MW]");
     eprintln!("  xaerotools import-zvcr --src DIR... -o OUT_ROOT [--world W] [--mw MW]");
@@ -74,8 +75,8 @@ fn print_help() {
     eprintln!("  xaerotools waypoints sync   [--root PATH]... [--vault PATH]");
     eprintln!("  xaerotools waypoints list   [--world W] [--archived-only] [--vault PATH]");
     eprintln!("  xaerotools waypoints export --world W -o DIR [--include-archived] [--vault PATH]");
-    eprintln!("  xaerotools tokens generate <player> [--config PATH]");
-    eprintln!("  xaerotools tokens list|revoke <player> [--config PATH]");
+    eprintln!("  xaerotools tokens generate <player>... [--config PATH]");
+    eprintln!("  xaerotools tokens list|revoke <player>... [--config PATH]");
     eprintln!("  xaerotools render-region <region.zip> -o out.png [--cave] [--debug-missing]");
     eprintln!("  xaerotools --version");
     eprintln!();
@@ -83,9 +84,12 @@ fn print_help() {
     eprintln!("all instances) — deleting one in game never removes it from the vault.");
     eprintln!("Sync runs automatically whenever the viewer starts.");
     eprintln!();
-    eprintln!("Tokens authenticate POST /ingest/v1/position (live player markers) and");
-    eprintln!("POST /ingest/v1/region (map upload: per-player backup + merged group map);");
-    eprintln!("a running server picks up generate/revoke within a second.");
+    eprintln!("Tokens authenticate the addon's POST /ingest/v1/* requests — live markers, map");
+    eprintln!("upload (per-player backup + merged group map), live chunk preview, XaeroPlus");
+    eprintln!("highlights; a running server picks up generate/revoke within a second.");
+    eprintln!("Each client names the world folder after how it reaches the server;");
+    eprintln!("--ingest-alias stores uploads for world folder FROM under TO, so friends'");
+    eprintln!("spellings (e.g. Multiplayer_2b2t.org=Multiplayer_2b2t) build one map.");
     eprintln!();
     eprintln!("render exports a block-coordinate box as one PNG (--bbox is snapped");
     eprintln!("outward to whole 512-block regions); stats and doctor are read-only");
@@ -125,27 +129,56 @@ fn tokens_cmd(args: &[String]) {
     // running server (roots added via the web UI).
     match sub {
         "generate" => {
-            let Some(player) = names.first() else {
-                eprintln!("usage: xaerotools tokens generate <player> [--config PATH]");
+            if names.is_empty() {
+                eprintln!("usage: xaerotools tokens generate <player>... [--config PATH]");
                 std::process::exit(2);
-            };
-            let token = config::with_file_lock(&path, || {
+            }
+            // The rule region ingest and the Share panel apply, checked for
+            // every name before anything is written: a token whose name the
+            // server refuses would show a marker but never upload a region.
+            let mut players: Vec<&str> = Vec::new();
+            for name in &names {
+                let player = name.trim();
+                if !xaerotools_server::safe_segment(player) {
+                    die(
+                        2,
+                        &format!(
+                            "{name:?}: player name must be a plain name (letters, digits, space, _-. and similar; max 128)"
+                        ),
+                    );
+                }
+                if !players.contains(&player) {
+                    players.push(player);
+                }
+            }
+            let minted = config::with_file_lock(&path, || {
                 let mut cfg = config::load(&path)?;
-                let token = cfg.set_token(player, now);
+                let minted: Vec<(&str, String, bool)> = players
+                    .iter()
+                    .map(|player| {
+                        let replaced = cfg.tokens.iter().any(|t| t.player == *player);
+                        (*player, cfg.set_token(player, now), replaced)
+                    })
+                    .collect();
                 config::save(&path, &cfg)?;
-                Ok::<String, String>(token)
+                Ok::<_, String>(minted)
             })
             .unwrap_or_else(|e| {
                 eprintln!("config: {e}");
                 std::process::exit(1);
             });
+            for (player, token, replaced) in &minted {
+                if *replaced {
+                    println!("replaced {player}'s existing token — the old one stopped working");
+                }
+                println!(
+                    "token for {player} (shown once — store it in the client config, never in shell args):"
+                );
+                println!("{token}");
+                println!();
+            }
             println!(
-                "token for {player} (shown once — store it in the client config, never in shell args):"
-            );
-            println!("{token}");
-            println!();
-            println!(
-                "use it as:  Authorization: Bearer <token>  on POST /ingest/v1/{{position,region}}"
+                "use it as:  Authorization: Bearer <token>  on POST /ingest/v1/{{position,region,preview,highlights}}"
             );
         }
         "list" => {
@@ -171,27 +204,38 @@ fn tokens_cmd(args: &[String]) {
             }
         }
         "revoke" => {
-            let Some(player) = names.first() else {
-                eprintln!("usage: xaerotools tokens revoke <player> [--config PATH]");
+            if names.is_empty() {
+                eprintln!("usage: xaerotools tokens revoke <player>... [--config PATH]");
                 std::process::exit(2);
-            };
+            }
+            let mut players: Vec<&str> = Vec::new();
+            for name in &names {
+                if !players.contains(&name.as_str()) {
+                    players.push(name);
+                }
+            }
             let revoked = config::with_file_lock(&path, || {
                 let mut cfg = config::load(&path)?;
-                let revoked = cfg.revoke_token(player);
-                if revoked {
+                let revoked: Vec<bool> = players.iter().map(|p| cfg.revoke_token(p)).collect();
+                if revoked.contains(&true) {
                     config::save(&path, &cfg)?;
                 }
-                Ok::<bool, String>(revoked)
+                Ok::<Vec<bool>, String>(revoked)
             })
             .unwrap_or_else(|e| {
                 eprintln!("config: {e}");
                 std::process::exit(1);
             });
-            if !revoked {
-                eprintln!("no token for {player}");
+            for (player, revoked) in players.iter().zip(&revoked) {
+                if *revoked {
+                    println!("revoked {player}'s token (a running server notices within ~1s)");
+                } else {
+                    eprintln!("no token for {player}");
+                }
+            }
+            if revoked.contains(&false) {
                 std::process::exit(1);
             }
-            println!("revoked {player}'s token (a running server notices within ~1s)");
         }
         _ => {
             eprintln!("usage: xaerotools tokens <generate|list|revoke> (see xaerotools help)");
@@ -361,6 +405,7 @@ fn merge_cmd(args: &[String]) {
             }
             "--apply" => opts.apply = true,
             "--resume" => opts.resume = true,
+            "--compat" => opts.compat = true,
             "--yes" => opts.auto_alias = true,
             "--json" => json = true,
             "--server" => {
@@ -397,6 +442,9 @@ fn merge_cmd(args: &[String]) {
         eprintln!("merge needs -o OUT (a fresh output directory)");
         std::process::exit(2);
     });
+    // The counter goes to stderr and is wiped before the report; a dry run
+    // only stats the trees and has nothing to wait for.
+    opts.progress = opts.apply && !json;
     // The output guard (empty unless --resume, never inside a source) lives in
     // merge_to_output, so the web UI's merge tool is held to the same rule.
     let report = match xaero_merge::merge_to_output(&positional[0], &positional[1], &out, &opts) {
@@ -409,20 +457,39 @@ fn merge_cmd(args: &[String]) {
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
-        print_merge_report(&report, &out);
+        print_merge_report(&report, &out, opts.compat);
     }
-    // A region that could not be merged is missing from OUT; that is not a
-    // successful run, however much else was written.
-    let failed: usize = report.units.iter().map(|u| u.merge_errors.len()).sum();
-    if failed > 0 {
+    // Anything that did not reach OUT, or reached it from one side only, is
+    // not a successful run, however much else was written.
+    let missing = report.units.iter().map(|u| u.missing).sum::<usize>() + report.copy_errors.len();
+    let kept: usize = report
+        .units
+        .iter()
+        .map(|u| u.merge_errors.len() - u.missing)
+        .sum();
+    let dbs = report.db_errors.len();
+    if missing > 0 {
+        eprintln!("{missing} file(s) did not reach OUT — see the ! lines above; OUT is incomplete");
+    }
+    if kept > 0 {
         eprintln!(
-            "{failed} region(s) could not be merged — see the ! lines above; OUT is incomplete"
+            "{kept} region(s) could not be merged, one side's file was kept as it is — see the ! lines above"
         );
+    }
+    if dbs > 0 {
+        eprintln!("{dbs} database(s) could not be merged — see the ! lines above");
+    }
+    if missing + kept + dbs > 0 {
         std::process::exit(1);
+    }
+    if report.applied && !json {
+        println!("\nTo play on the merged map: close the game, then replace each world folder in");
+        println!(".minecraft/xaero/world-map/ and .minecraft/xaero/minimap/ with its copy from");
+        println!("{} (keep the old folders as a backup).", out.display());
     }
 }
 
-fn print_merge_report(r: &xaero_merge::MergeReport, out: &std::path::Path) {
+fn print_merge_report(r: &xaero_merge::MergeReport, out: &std::path::Path, compat: bool) {
     if !r.suggested_aliases.is_empty() {
         println!("Suggested world pairings (re-run with --yes or --alias to accept):");
         for (a, b) in &r.suggested_aliases {
@@ -440,27 +507,52 @@ fn print_merge_report(r: &xaero_merge::MergeReport, out: &std::path::Path) {
         println!("warning: {w}");
     }
     println!();
+    // Several world pairs share one table, so a row names its world too.
+    let rows: Vec<(String, &xaero_merge::UnitReport)> = r
+        .units
+        .iter()
+        .map(|u| {
+            let layer = match u.cave {
+                None => String::new(),
+                Some(n) => format!(" cave:{n}"),
+            };
+            (format!("{}/{}/{}{layer}", u.world, u.dim, u.mw), u)
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(28);
     println!(
-        "{:<28} {:>8} {:>8} {:>9}",
+        "{:<width$} {:>8} {:>8} {:>9}",
         "unit", "A only", "B only", "conflicts"
     );
-    for u in &r.units {
-        let layer = match u.cave {
-            None => String::new(),
-            Some(n) => format!(" cave:{n}"),
-        };
+    for (label, u) in &rows {
         println!(
-            "{:<28} {:>8} {:>8} {:>9}",
-            format!("{}/{}{layer}", u.dim, u.mw),
-            u.only_a,
-            u.only_b,
-            u.conflicts
+            "{label:<width$} {:>8} {:>8} {:>9}",
+            u.only_a, u.only_b, u.conflicts
         );
         for e in &u.merge_errors {
             println!("    ! {e}");
         }
     }
     println!("total region files out: {}", r.total_regions_out());
+    if compat {
+        println!(
+            "8.x regions {} as 7.8 (--compat): {}",
+            if r.applied {
+                "re-encoded"
+            } else {
+                "to re-encode"
+            },
+            r.transcoded
+        );
+    }
+    for e in &r.copy_errors {
+        println!("    ! {e}");
+    }
     for db in &r.dbs {
         for t in &db.tables {
             println!(
@@ -476,6 +568,9 @@ fn print_merge_report(r: &xaero_merge::MergeReport, out: &std::path::Path) {
                 t.dest_rows_after
             );
         }
+    }
+    for e in &r.db_errors {
+        println!("    ! {e}");
     }
     println!("waypoint files merged: {}", r.waypoint_files_merged);
     if r.applied {
@@ -518,48 +613,14 @@ fn db_merge_cmd(args: &[String]) {
         std::process::exit(2);
     }
     let base = positional[0].clone();
-    let dest = match &out {
-        Some(o) => {
-            if apply {
-                if o.exists() {
-                    eprintln!("output {} already exists", o.display());
-                    std::process::exit(1);
-                }
-                std::fs::copy(&base, o).unwrap_or_else(|e| {
-                    eprintln!("copy base: {e}");
-                    std::process::exit(1);
-                });
-            }
-            if apply { o.clone() } else { base.clone() }
-        }
-        None => base.clone(),
-    };
     if apply && out.is_none() {
         eprintln!(
             "note: merging IN PLACE into {} (use -o OUT.db to keep it untouched)",
-            dest.display()
+            base.display()
         );
     }
     let sources: Vec<&std::path::Path> = positional[1..].iter().map(|p| p.as_path()).collect();
-    // Drawing DBs have their own schema; the highlight merger's v2
-    // normalisation fails on them and leaves OUT a plain copy of BASE.
-    let is_drawing = [&base, &dest].iter().any(|p| {
-        p.file_name()
-            .is_some_and(|n| xaero_db::drawing::is_drawing_db(&n.to_string_lossy()))
-    });
-    let merged = if is_drawing {
-        xaero_db::drawing::merge_into(&dest, &sources, apply).map(|dr| {
-            xaero_db::merge::DbMergeReport {
-                dest: dr.dest,
-                sources: dr.sources,
-                tables: dr.tables,
-                applied: dr.applied,
-            }
-        })
-    } else {
-        xaero_db::merge::merge_into(&dest, &sources, apply)
-    };
-    match merged {
+    match xaero_db::merge::merge_databases(&base, &sources, out.as_deref(), apply) {
         Ok(report) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -570,8 +631,16 @@ fn db_merge_cmd(args: &[String]) {
                         t.table, t.dest_rows_before, t.source_rows, t.overlap, t.dest_rows_after
                     );
                 }
+                println!(
+                    "overlaps keep {}",
+                    match report.overlap_rule {
+                        "tallest" => "the tallest column (LavaColumns: foundTime is a height)",
+                        "base" => "the row BASE already has",
+                        _ => "the oldest foundTime",
+                    }
+                );
                 if apply {
-                    println!("DONE -> {}", dest.display());
+                    println!("DONE -> {}", report.dest);
                 } else {
                     println!("DRY RUN — nothing written. Re-run with --apply.");
                 }
@@ -589,6 +658,7 @@ fn serve_cmd(args: &[String], open_default: bool) {
     let mut open = open_default;
     let mut lan = false;
     let mut port: u16 = 45746;
+    let mut port_given = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -598,6 +668,7 @@ fn serve_cmd(args: &[String], open_default: bool) {
                     .push(PathBuf::from(value(args, &mut i, "--root")));
             }
             "--port" => {
+                port_given = true;
                 port = match value(args, &mut i, "--port").parse() {
                     Ok(0) => die(
                         2,
@@ -609,7 +680,17 @@ fn serve_cmd(args: &[String], open_default: bool) {
             }
             "--lan" => lan = true,
             "--password" => {
+                if config.password.is_some() {
+                    die(2, "--password / --password-file: give one of them, once");
+                }
                 config.password = Some(value(args, &mut i, "--password"));
+            }
+            "--password-file" => {
+                if config.password.is_some() {
+                    die(2, "--password / --password-file: give one of them, once");
+                }
+                let path = PathBuf::from(value(args, &mut i, "--password-file"));
+                config.password = Some(read_password_file(&path));
             }
             "--vault" => {
                 config.vault_path = Some(PathBuf::from(value(args, &mut i, "--vault")));
@@ -624,8 +705,33 @@ fn serve_cmd(args: &[String], open_default: bool) {
                 config.ingest_dir = Some(PathBuf::from(value(args, &mut i, "--ingest-dir")));
             }
             "--ingest-no-caves" => config.ingest_no_caves = true,
+            "--ingest-alias" => {
+                let alias = value(args, &mut i, "--ingest-alias");
+                let Some((from, to)) = alias.split_once('=') else {
+                    die(2, "--ingest-alias must be FROM=TO");
+                };
+                if from.is_empty() {
+                    die(2, "--ingest-alias must be FROM=TO");
+                }
+                if !xaerotools_server::safe_segment(to) {
+                    die(
+                        2,
+                        &format!(
+                            "--ingest-alias: {to:?} is not an accepted world folder name \
+                             (letters, digits, spaces and _-.$%()',+&@~, not starting with a dot)"
+                        ),
+                    );
+                }
+                config
+                    .ingest_aliases
+                    .push((from.to_string(), to.to_string()));
+            }
             "--ingest-require-token" => config.ingest_require_token = true,
             "--live-poll" => config.live_poll = true,
+            "--help" | "-h" => {
+                print_help();
+                return;
+            }
             "--open" => open = true,
             other => {
                 eprintln!("unknown arg: {other}");
@@ -636,9 +742,22 @@ fn serve_cmd(args: &[String], open_default: bool) {
     }
     if lan && config.password.is_none() {
         eprintln!(
-            "--lan requires --password <pw> (everyone on your network could see your map otherwise)"
+            "--lan requires --password <pw> or --password-file <path> (everyone on your network could see your map otherwise)"
         );
         std::process::exit(2);
+    }
+    // The flag exists for a server behind a reverse proxy, and the Host pin,
+    // the only guard a password-less server has, passes whatever a proxy
+    // forwards as Host: 127.0.0.1.
+    if config.ingest_require_token && config.password.is_none() {
+        die(
+            2,
+            "--ingest-require-token means a reverse proxy fronts this server, and a proxied \
+             server needs a password: without one, every visitor the proxy forwards is the \
+             local user (the whole map, token minting, folder browsing, merge tools). Run \
+             `xaerotools serve --password-file <path>` without --lan behind the proxy; the \
+             password also turns the tokenless ingest exemption off.",
+        );
     }
     if lan {
         eprintln!(
@@ -650,23 +769,38 @@ fn serve_cmd(args: &[String], open_default: bool) {
     } else {
         [127, 0, 0, 1].into()
     };
-    // If the chosen port is taken (another instance, another app), walk
-    // forward a little instead of failing — double-click must Just Work.
-    // Exhausting the range has to say so: falling through to the raw bind
-    // error just tells the user "Address already in use" about a port they
-    // never picked.
-    let last = port.saturating_add(19);
-    let chosen = (port..=last)
-        .find(|&candidate| std::net::TcpListener::bind((host, candidate)).is_ok())
-        .unwrap_or_else(|| {
+    let chosen = if lan || port_given {
+        // Friends and clients already hold this port: moving would leave them
+        // talking to whatever owns it now, quite possibly another instance.
+        if std::net::TcpListener::bind((host, port)).is_err() {
             die(
                 2,
-                &format!("ports {port}..{last} are all in use — pass --port N"),
-            )
-        });
-    if chosen != port {
-        eprintln!("port {port} is busy — using {chosen} instead");
-    }
+                &format!(
+                    "port {port} is already in use (another XaeroTools?) — stop that program or pass a different --port"
+                ),
+            );
+        }
+        port
+    } else {
+        // If the default port is taken (another instance, another app), walk
+        // forward a little instead of failing — double-click must Just Work.
+        // Exhausting the range has to say so: falling through to the raw bind
+        // error just tells the user "Address already in use" about a port they
+        // never picked.
+        let last = port.saturating_add(19);
+        let chosen = (port..=last)
+            .find(|&candidate| std::net::TcpListener::bind((host, candidate)).is_ok())
+            .unwrap_or_else(|| {
+                die(
+                    2,
+                    &format!("ports {port}..{last} are all in use — pass --port N"),
+                )
+            });
+        if chosen != port {
+            eprintln!("port {port} is busy — using {chosen} instead");
+        }
+        chosen
+    };
     config.bind = (host, chosen).into();
     // Roots persisted in the config file (added via the web UI) count too.
     let config_path = config
@@ -712,8 +846,19 @@ fn serve_cmd(args: &[String], open_default: bool) {
             }
         );
     }
-    let url = format!("http://{}", config.bind);
+    // Under --lan the bind address is 0.0.0.0, which no browser can be sent to.
+    let url = format!("http://127.0.0.1:{chosen}");
     eprintln!("XaeroTools listening on {url}");
+    if lan {
+        match xaerotools_server::lan_ip() {
+            Some(ip) => eprintln!(
+                "on your network (Wi-Fi/LAN): http://{ip}:{chosen} — over Tailscale, use the address `tailscale ip -4` prints instead"
+            ),
+            None => eprintln!(
+                "could not find this machine's network address — friends use http://<its LAN IP>:{chosen} (ipconfig or `ip addr` shows it)"
+            ),
+        }
+    }
     if open {
         eprintln!("Your map is in the browser — keep this window open while you use it.");
         open_browser(&url);
@@ -748,6 +893,36 @@ pub(crate) fn value(args: &[String], i: &mut usize, flag: &str) -> String {
     match args.get(*i) {
         Some(v) => v.clone(),
         None => die(2, &format!("{flag} needs a value (see xaerotools help)")),
+    }
+}
+
+/// `--password-file`: the first line of the file. Keeps the viewer password
+/// off argv, which every local user can read through /proc/<pid>/cmdline.
+/// A UTF-8 BOM (Notepad) and trailing blanks (`echo pw > file` in cmd) are
+/// not part of it: nobody could type them at the login page.
+fn read_password_file(path: &Path) -> String {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        // Not UTF-8: typically a PowerShell 5 `>` redirect, which writes UTF-16.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => die(
+            2,
+            &format!(
+                "--password-file {}: {e} (save it as plain UTF-8 text)",
+                path.display()
+            ),
+        ),
+        Err(e) => die(2, &format!("--password-file {}: {e}", path.display())),
+    };
+    let first = text
+        .lines()
+        .next()
+        .map(|line| line.trim_start_matches('\u{feff}').trim_end());
+    match first {
+        Some(line) if !line.is_empty() => line.to_string(),
+        _ => die(
+            2,
+            &format!("--password-file {}: first line is empty", path.display()),
+        ),
     }
 }
 
@@ -855,4 +1030,26 @@ fn write_png(path: &PathBuf, rgba: &[u8], w: u32, h: u32) {
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().expect("png header");
     writer.write_image_data(rgba).expect("png data");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_file_drops_a_bom_and_trailing_blanks() {
+        let dir = std::env::temp_dir().join(format!("xt-pwfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("password.txt");
+        for (text, password) in [
+            ("\u{feff}secret\r\n", "secret"),
+            ("secret \r\nsecond line", "secret"),
+            ("secret\t\r", "secret"),
+            (" spaced pw\n", " spaced pw"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_password_file(&file), password, "{text:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -48,11 +48,12 @@
       </div>
 
       <div class="float-panel" id="panel-share" data-title="Live share" hidden>
-        <label>Server URL (paste into the companion addon)</label>
+        <label id="share-url-label">Address for friends (paste into the companion addon)</label>
         <div class="goto-row">
           <input id="share-url" readonly spellcheck="false" />
-          <button id="share-url-copy" title="Copy the URL">Copy</button>
+          <button id="share-url-copy" title="Copy the address">Copy</button>
         </div>
+        <div class="muted" id="share-reach-note" hidden></div>
         <div class="fp-group" id="share-tokens-group" hidden>
           <label>Player tokens</label>
           <ul id="token-list"></ul>
@@ -73,16 +74,18 @@
         </div>
         <div class="fp-group" id="share-lan-note" hidden>
           <span class="muted">
-            Token management is local-only — generate tokens on the server box
-            (open this map there, or run <code>xaerotools tokens generate</code>).
+            Tokens are made on the server box, in a terminal:
+            <code>xaerotools tokens generate &lt;account&gt;</code> — add the same
+            <code>--config PATH</code> the server was started with, if it was. The
+            running server picks a new token up within a second.
           </span>
         </div>
         <div class="fp-group">
           <label>How it works</label>
           <ol class="muted share-howto">
             <li>Install the XaeroTools Companion addon (Meteor Client).</li>
-            <li>Enable <b>XaeroTools&nbsp;Sync</b>, paste the URL and a token.</li>
-            <li><code>.xt sync</code> once uploads the whole local map; new mapping streams automatically.</li>
+            <li>Open the <b>XaeroTools</b> tab in Meteor's top bar, paste the address and a token, turn on <b>enabled</b>.</li>
+            <li>In game, <code>.xt sync</code> once uploads that world's whole map; new mapping streams automatically.</li>
           </ol>
           <div class="muted" id="share-ingest-dir"></div>
           <div class="muted">
@@ -228,6 +231,7 @@
       <footer id="statusbar">
         <span id="coords">X: – Z: –</span>
         <span id="tile-loading" hidden>rendering tiles…</span>
+        <span id="live-state" hidden></span>
         <span id="map-name"></span>
       </footer>
     </div>

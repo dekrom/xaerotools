@@ -21,7 +21,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::merge::TableMergeReport;
+use crate::merge::{DbMergeReport, TableMergeReport};
 use crate::{inspect, open_conn_readonly, quote_ident, MetadataShape};
 
 /// True for a file name that is a XaeroPlus drawing database.
@@ -60,6 +60,28 @@ impl DrawingFamily {
         DrawingFamily::ALL
             .iter()
             .find_map(|f| table.strip_suffix(f.suffix()).map(|dim| (dim, *f)))
+    }
+
+    /// The column list the mod creates this family's tables with
+    /// (`DrawingDatabase.create*Table0`).
+    fn columns_ddl(self) -> &'static str {
+        match self {
+            DrawingFamily::Highlights => {
+                "(x INTEGER, z INTEGER, color INTEGER, PRIMARY KEY (x, z))"
+            }
+            DrawingFamily::Lines => {
+                "(x1 INTEGER, z1 INTEGER, x2 INTEGER, z2 INTEGER, color INTEGER, \
+                 PRIMARY KEY (x1, z1, x2, z2))"
+            }
+            DrawingFamily::Texts => {
+                "(value TEXT, x INTEGER, z INTEGER, color INTEGER, scale REAL, \
+                 PRIMARY KEY (x, z))"
+            }
+            DrawingFamily::Ellipses => {
+                "(centerX INTEGER, centerZ INTEGER, radiusX INTEGER, radiusZ INTEGER, \
+                 color INTEGER, PRIMARY KEY (centerX, centerZ, radiusX, radiusZ))"
+            }
+        }
     }
 }
 
@@ -307,6 +329,19 @@ pub struct DrawingMergeReport {
     pub applied: bool,
 }
 
+/// Same shape as a highlight merge, so both kinds land in one report section.
+impl From<DrawingMergeReport> for DbMergeReport {
+    fn from(r: DrawingMergeReport) -> Self {
+        DbMergeReport {
+            dest: r.dest,
+            sources: r.sources,
+            tables: r.tables,
+            applied: r.applied,
+            overlap_rule: "base",
+        }
+    }
+}
+
 /// Merges drawing DBs into `dest` (modified in place — callers doing `-o out`
 /// copy first). Sources are attached read-only and never modified.
 ///
@@ -317,9 +352,13 @@ pub struct DrawingMergeReport {
 /// arbitrate with, and the alternative (keeping only one side) is the data
 /// loss this replaces.
 ///
-/// Tables missing on the destination are created from the source's own DDL —
-/// XaeroPlus creates them lazily per dimension, so whole families and whole
-/// custom dimensions can be absent, not just the v1 `-ellipses` tables.
+/// Tables missing on the destination are created — XaeroPlus creates them
+/// lazily per dimension, so whole families and whole custom dimensions can be
+/// absent, not just the v1 `-ellipses` tables. They are created from the
+/// mod's own fixed statement for the family, never from the definition stored
+/// in the source: a source is somebody else's file, and the text in its
+/// `sqlite_master` is whatever its sender wrote there. A source table that
+/// belongs to none of the four families is not a drawing and is left out.
 pub fn merge_into(
     dest: &Path,
     sources: &[&Path],
@@ -327,16 +366,10 @@ pub fn merge_into(
 ) -> Result<DrawingMergeReport, String> {
     let e = |e: rusqlite::Error| e.to_string();
     let conn = if apply {
-        Connection::open(dest)
+        Connection::open(dest).map_err(|er| format!("open {}: {er}", dest.display()))?
     } else {
-        Connection::open_with_flags(
-            dest,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    }
-    .map_err(|er| format!("open {}: {er}", dest.display()))?;
+        crate::open_dry_run(dest)?
+    };
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(e)?;
     if apply {
@@ -353,9 +386,7 @@ pub fn merge_into(
 
     for (i, source) in sources.iter().enumerate() {
         let alias = format!("src{i}");
-        let uri = crate::attach_uri(source);
-        conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
-            .map_err(|er| format!("attach {}: {er}", source.display()))?;
+        crate::attach_readonly(&conn, source, &alias)?;
         let result = merge_one(&conn, &alias, apply, &mut report.tables);
         conn.execute_batch(&format!("DETACH DATABASE {alias}"))
             .map_err(e)?;
@@ -376,24 +407,24 @@ fn merge_one(
 ) -> Result<(), String> {
     let e = |e: rusqlite::Error| e.to_string();
 
-    // Every source table except the migration ledger, with its own DDL.
-    let mut src_tables: Vec<(String, String)> = Vec::new();
+    // Every source table that belongs to a drawing family.
+    let mut src_tables: Vec<(String, DrawingFamily)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT name, COALESCE(sql,'') FROM {alias}.sqlite_master WHERE type='table' \
+                "SELECT name FROM {alias}.sqlite_master WHERE type='table' \
                  AND name NOT LIKE 'sqlite_%' AND name != 'metadata' ORDER BY name"
             ))
             .map_err(e)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(e)?;
-        for row in rows.flatten() {
-            src_tables.push(row);
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(e)?;
+        for table in rows.flatten() {
+            if let Some((_, family)) = DrawingFamily::from_table(&table) {
+                src_tables.push((table, family));
+            }
         }
     }
 
-    for (table, ddl) in src_tables {
+    for (table, family) in src_tables {
         // Drawing table names are always canonical resource keys — unlike
         // highlight DBs there is no v0 numeric-name form to map.
         let qsrc = format!("{alias}.{}", quote_ident(&table));
@@ -402,8 +433,9 @@ fn merge_one(
             .query_row(&format!("SELECT COUNT(*) FROM {qsrc}"), [], |r| r.get(0))
             .map_err(e)?;
         let mut dest_exists = table_exists(conn, "main", &table)?;
-        if apply && !dest_exists && !ddl.is_empty() {
-            conn.execute_batch(&ddl).map_err(e)?;
+        if apply && !dest_exists {
+            conn.execute_batch(&format!("CREATE TABLE {qdst} {}", family.columns_ddl()))
+                .map_err(e)?;
             dest_exists = true;
         }
 
@@ -678,6 +710,126 @@ mod tests {
             .unwrap()
             .lines
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The output of `-o` is named by the user, so the drawing merger has to
+    /// be recognised by the base — the highlight merger cannot read this
+    /// schema and would fail after the copy was already made.
+    #[test]
+    fn merging_into_a_copy_recognises_a_drawing_base() {
+        let dir = scratch("copy");
+        let base = dir.join("XaeroPlusDrawing.db");
+        let src = dir.join("from-a-friend.db");
+        let out = dir.join("Merged.db");
+        mk_drawing(&base, "minecraft:overworld", 1, false);
+        mk_drawing(&src, "minecraft:overworld", 2, true);
+
+        let dry = crate::merge::merge_databases(&base, &[&src], Some(&out), false).unwrap();
+        assert!(!dry.applied && !out.exists());
+        let report = crate::merge::merge_databases(&base, &[&src], Some(&out), true).unwrap();
+        assert_eq!(report.overlap_rule, "base");
+        let merged = open_readonly(&out).unwrap();
+        let ow = merged.read_dimension("minecraft:overworld").unwrap();
+        assert_eq!((ow.highlights.len(), ow.ellipses.len()), (2, 1));
+        drop(merged);
+        // The base itself was only read.
+        let untouched = open_readonly(&base).unwrap();
+        assert_eq!(
+            untouched
+                .read_dimension("minecraft:overworld")
+                .unwrap()
+                .highlights
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drawing DB is somebody else's file. Whatever its `sqlite_master`
+    /// claims a table's definition is, none of it may be run: here the stored
+    /// text carries a second statement that would create a file of the
+    /// sender's choosing, and a table no drawing family owns.
+    #[test]
+    fn merge_never_runs_sql_stored_in_a_source() {
+        let dir = scratch("hostile");
+        let dest = dir.join("dest.db");
+        let src = dir.join("src.db");
+        let planted = dir.join("planted.sqlite");
+        mk_drawing(&dest, "minecraft:overworld", 1, false);
+        mk_drawing(&src, "minecraft:brazil", 2, true);
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch("CREATE TABLE extra (c TEXT); INSERT INTO extra VALUES ('x');")
+                .unwrap();
+            let payload = format!(
+                "; ATTACH DATABASE '{}' AS p; CREATE TABLE p.t (c TEXT); \
+                 INSERT INTO p.t VALUES ('planted')",
+                planted.display()
+            );
+            conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE sqlite_master SET sql = sql || ?1 \
+                     WHERE name IN ('minecraft:brazil-texts', 'extra')",
+                    [&payload],
+                )
+                .unwrap();
+            assert_eq!(changed, 2);
+            conn.execute_batch("PRAGMA writable_schema = OFF").unwrap();
+        }
+        // The doctored file still opens and reads as a normal drawing DB.
+        let stored: String = Connection::open(&src)
+            .unwrap()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'minecraft:brazil-texts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains("ATTACH DATABASE"), "{stored}");
+        assert_eq!(
+            open_readonly(&src)
+                .unwrap()
+                .read_dimension("minecraft:brazil")
+                .unwrap()
+                .texts
+                .len(),
+            1
+        );
+
+        merge_into(&dest, &[&src], true).unwrap();
+        assert!(
+            !planted.exists(),
+            "SQL stored in the source database was executed"
+        );
+        let db = open_readonly(&dest).unwrap();
+        let br = db.read_dimension("minecraft:brazil").unwrap();
+        assert_eq!(br.texts.len(), 1, "the table itself is still merged");
+        assert_eq!(br.texts[0].value, "mark2");
+        assert_eq!(
+            (br.highlights.len(), br.lines.len(), br.ellipses.len()),
+            (1, 1, 1)
+        );
+        assert!(
+            !db.tables.iter().any(|t| t == "extra"),
+            "a table outside the four families is not a drawing: {:?}",
+            db.tables
+        );
+        // The tables it did create are the mod's own shapes.
+        let ddl: String = db
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'minecraft:brazil-texts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ddl,
+            "CREATE TABLE \"minecraft:brazil-texts\" (value TEXT, x INTEGER, z INTEGER, \
+             color INTEGER, scale REAL, PRIMARY KEY (x, z))"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

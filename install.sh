@@ -9,7 +9,9 @@
 #   ./install.sh                  build if needed, install binary + launcher
 #   ./install.sh --dry-run        print what would happen, touch nothing
 #   ./install.sh --addon          also install the companion addon jar into
-#                                 every detected .minecraft/mods folder
+#                                 every detected .minecraft/mods folder,
+#                                 replacing other builds of it for the same
+#                                 Minecraft version
 #   ./install.sh --mods-dir PATH  install the jar into exactly this folder
 #   ./install.sh --mc-version X   use the jar built for Minecraft X instead of
 #                                 reading the version off the instance (needed
@@ -55,8 +57,9 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 # 1. Binary: build via setup.sh only when missing or older than the sources.
-if [ ! -x target/release/xaerotools ]; then
-  say "no release binary — building via ./setup.sh"
+if [ ! -x target/release/xaerotools ] \
+   || [ -n "$(find Cargo.toml Cargo.lock crates assets webui/dist -newer target/release/xaerotools -print -quit 2>/dev/null)" ]; then
+  say "release binary missing or older than the sources — building via ./setup.sh"
   run ./setup.sh
 fi
 [ "$DRY" = 1 ] || [ -x target/release/xaerotools ] || die "build did not produce target/release/xaerotools"
@@ -75,7 +78,10 @@ if [ ! -f "$ICON" ]; then
     if [ "$DRY" = 1 ]; then
       echo "DRY: target/release/xaerotools render-region \"$corpus_region\" -o \"$ICON\""
     else
-      target/release/xaerotools render-region "$corpus_region" -o "$ICON" >/dev/null
+      # A half-written PNG would be kept as the icon forever (the -f test
+      # above), so a failed render removes it and the next run tries again.
+      target/release/xaerotools render-region "$corpus_region" -o "$ICON" >/dev/null \
+        || { rm -f "$ICON"; say "icon render failed — skipped, the launcher gets a generic icon"; }
     fi
   fi
 fi
@@ -122,16 +128,33 @@ if [ "$ADDON" = 1 ]; then
   # pile. The version is the part after '+': <mod ver>+<mc ver>.jar.
   jar_mc_versions() { printf '%s\n' "$jars" | sed -n 's/.*+\([^+]*\)\.jar$/\1/p' | sort -Vu | paste -sd' ' -; }
   jar_for_mc() {
+    local want
+    # Some jars cover more than the release in their name (mod.mc_compat in
+    # the addon's stonecutter.properties.toml): 1.21.10 also loads on 1.21.9,
+    # and each 26.x jar on every patch release of its line.
+    case "$1" in
+      1.21.9) want=1.21.10 ;;
+      26.1 | 26.1.*) want=26.1.2 ;;
+      26.2.*) want=26.2 ;;
+      26.3.*) want=26.3 ;;
+      *) want=$1 ;;
+    esac
     printf '%s\n' "$jars" | while IFS= read -r j; do
-      case "${j##*/}" in *"+$1.jar") printf '%s\t%s\n' "${j##*/}" "$j" ;; esac
+      case "${j##*/}" in *"+$want.jar") printf '%s\t%s\n' "${j##*/}" "$j" ;; esac
     done | sort -V | tail -1 | cut -f2   # newest mod version built for it
   }
   # Prism/MultiMC record the Minecraft version in the instance metadata beside
-  # the .minecraft folder; the vanilla launcher's shared mods folder does not,
-  # so there --mc-version is the only answer. Prints nothing when unsure.
+  # the game folder (.minecraft, or minecraft in newer Prism instances); the
+  # vanilla launcher's shared mods folder does not, so there --mc-version is
+  # the only answer. Prints nothing when unsure.
   mods_dir_mc() {
     local inst="${1%/}" out=""
-    inst="${inst%/mods}"; inst="${inst%/.minecraft}"
+    inst="${inst%/mods}"
+    # One level only: an instance may itself be called "minecraft".
+    case "$inst" in
+      */.minecraft) inst="${inst%/.minecraft}" ;;
+      */minecraft) inst="${inst%/minecraft}" ;;
+    esac
     if [ -f "$inst/mmc-pack.json" ]; then
       # '}' splits the component list one per line, so key order inside a
       # component does not matter and a nested "requires" block cannot be
@@ -149,8 +172,9 @@ if [ "$ADDON" = 1 ]; then
   else
     mods_dirs=()
     for d in "$HOME/.minecraft/mods" \
-             "$HOME"/.local/share/PrismLauncher/instances/*/.minecraft/mods \
-             "$HOME"/.local/share/multimc/instances/*/.minecraft/mods; do
+             "$HOME"/.local/share/PrismLauncher/instances/*/{.minecraft,minecraft}/mods \
+             "$HOME"/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances/*/{.minecraft,minecraft}/mods \
+             "$HOME"/.local/share/multimc/instances/*/{.minecraft,minecraft}/mods; do
       [ -d "$d" ] && mods_dirs+=("$d")
     done
     [ ${#mods_dirs[@]} -gt 0 ] || die "no mods folder found — pass --mods-dir PATH"
@@ -172,6 +196,15 @@ if [ "$ADDON" = 1 ]; then
     fi
     say "installing addon -> $d/$(basename "$jar")"
     run install -Dm644 "$jar" "$d/$(basename "$jar")"
+    # Two builds of one mod for the same Minecraft version cannot both load:
+    # Fabric keeps a single jar per mod id, so a leftover would shadow the
+    # new one or sit there dead. Jars for other Minecraft versions are left
+    # alone — a shared mods folder may hold them on purpose.
+    for old in "$d"/xaerotools-companion-*+"${jar##*+}"; do
+      [ -e "$old" ] && [ "${old##*/}" != "${jar##*/}" ] || continue
+      say "removing other build $old"
+      run rm -f "$old"
+    done
     installed=$((installed + 1))
   done
   [ "$installed" -gt 0 ] || die "no addon jar installed — see the skipped folders above"
@@ -182,10 +215,11 @@ if [ "$DRY" = 1 ]; then
   say "dry run complete — nothing was touched"
   exit 0
 fi
-"$BIN_DST" tokens list >/dev/null 2>&1 || die "installed binary failed to run"
+"$BIN_DST" --version >/dev/null 2>&1 || die "installed binary failed to run"
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) say "note: ~/.local/bin is not on PATH — the menu entry still works" ;;
 esac
 say "done. Launch 'XaeroTools Map' from the app menu (or: xaerotools serve --open)"
-say "tokens & sharing live in the map's Share panel; addon settings in Meteor's GUI"
+say "to share with friends, start it from a terminal instead: xaerotools serve --lan --password-file FILE (README: Playing together)"
+say "addon settings live in Meteor's GUI"

@@ -8,7 +8,8 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # you ran this", not to the staging tempdir that is deleted at the end.
 OUT="$(realpath -m "${1:-$REPO/../xaerotools-bundle.zip}")"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+BIN_NEW=""
+trap 'rm -rf "$TMP"; [ -z "$BIN_NEW" ] || rm -f "$BIN_NEW"' EXIT
 STAGE="$TMP/xaerotools-bundle"
 mkdir -p "$STAGE/bin"
 
@@ -16,7 +17,11 @@ echo "==> building release binary"
 (cd "$REPO" && cargo build --release -p xaerotools)
 
 echo "==> staging"
-rsync -a --exclude='target/' --exclude='node_modules/' "$REPO/" "$STAGE/xaerotools/"
+# Whatever .gitignore keeps out of a commit stays out of the bundle too: the
+# ignored names are the ingest tokens (accounts.txt), the server's config and
+# the vault, and this zip is made to be handed to someone else.
+rsync -a --exclude='target/' --exclude='node_modules/' --filter=':- .gitignore' \
+  "$REPO/" "$STAGE/xaerotools/"
 if [ -d "$REPO/../sample data" ]; then
   rsync -a "$REPO/../sample data/" "$STAGE/sample data/"
 fi
@@ -31,7 +36,12 @@ fi
 # prebuilt binary too — staging into a tempdir never touched it before, so
 # the copy beside the repo went stale after every build.
 if [ -d "$REPO/../bin" ]; then
-  cp "$STAGE/bin/$BIN_NAME" "$REPO/../bin/$BIN_NAME"
+  # Copied beside the old file and renamed over it: writing in place fails
+  # with "Text file busy" while that binary is running.
+  BIN_NEW="$REPO/../bin/$BIN_NAME.new"
+  cp "$STAGE/bin/$BIN_NAME" "$BIN_NEW"
+  mv -f "$BIN_NEW" "$REPO/../bin/$BIN_NAME"
+  BIN_NEW=""
   echo "==> refreshed $(realpath "$REPO/../bin/$BIN_NAME")"
 fi
 # START-HERE lives at the bundle root; source of truth is docs/START-HERE.md.

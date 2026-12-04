@@ -333,6 +333,8 @@ fn usage_errors_do_not_panic() {
         &["merge", "a", "b", "-o", "out", "--alias", "no-equals"],
         &["merge", "a", "b", "-o", "out", "--prefer", "B"],
         &["serve", "--port", "0"],
+        &["serve", "--lan"],
+        &["serve", "--lan", "--password-file"],
         &["render", "--bbox"],
         &["stats", "--sample"],
         &["doctor", "--world"],
@@ -354,4 +356,364 @@ fn usage_errors_do_not_panic() {
     assert_eq!(xt(&["help"]).status.code(), Some(0));
     assert_eq!(xt(&["--help"]).status.code(), Some(0));
     assert_eq!(xt(&["bogus"]).status.code(), Some(2));
+}
+
+/// `--password-file` takes the first line of the file; a missing or empty file,
+/// or mixing it with `--password`, is a usage error (exit 2) so a misconfigured
+/// server never comes up unprotected.
+#[test]
+fn password_file_misuse_is_a_usage_error() {
+    let dir = scratch("pwfile");
+    let empty = dir.join("empty");
+    std::fs::write(&empty, "\n").expect("write empty password file");
+    let empty = empty.to_str().unwrap();
+    let missing = dir.join("missing");
+    let missing = missing.to_str().unwrap();
+    for args in [
+        &["serve", "--lan", "--password-file", missing][..],
+        &["serve", "--lan", "--password-file", empty],
+        &[
+            "serve",
+            "--lan",
+            "--password",
+            "pw",
+            "--password-file",
+            missing,
+        ],
+        &[
+            "serve",
+            "--lan",
+            "--password-file",
+            missing,
+            "--password",
+            "pw",
+        ],
+    ] {
+        let out = xt(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("--password-file"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a `serve` that must refuse to start. A regression would serve
+/// forever, so it is killed after a while and then has no exit code.
+fn xt_refused(args: &[&str]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xaerotools"))
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run xaerotools");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().expect("wait for xaerotools").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().expect("xaerotools output")
+}
+
+/// `serve` flags that keep a refused start away from the user's own data.
+fn scratch_serve_args(dir: &Path) -> Vec<String> {
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).expect("empty root");
+    [
+        ("--root", empty),
+        ("--config", dir.join("config.json")),
+        ("--vault", dir.join("vault.db")),
+        ("--ingest-dir", dir.join("ingest")),
+    ]
+    .into_iter()
+    .flat_map(|(flag, path)| [flag.to_string(), path.display().to_string()])
+    .collect()
+}
+
+/// Behind a proxy that forwards `Host: 127.0.0.1`, a server without a
+/// password treats every visitor as the local user, so the proxy flag alone
+/// must not start one.
+#[test]
+fn ingest_require_token_without_a_password_is_refused() {
+    let dir = scratch("require-token");
+    // A held port: were the flag accepted, the start would stop there too,
+    // with a message this test does not take for the refusal.
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("hold a port");
+    let port = held.local_addr().expect("held port").port().to_string();
+    let mut args = vec![
+        "serve".to_string(),
+        "--ingest-require-token".to_string(),
+        "--port".to_string(),
+        port,
+    ];
+    args.extend(scratch_serve_args(&dir));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = xt_refused(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--password-file"), "{stderr}");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only the default local start walks to the next free port; a port the user
+/// named is one friends and clients already hold.
+#[test]
+fn a_busy_port_given_with_port_is_an_error() {
+    let dir = scratch("busy-port");
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("hold a port");
+    let port = held.local_addr().expect("held port").port().to_string();
+    let mut args = vec!["serve".to_string(), "--port".to_string(), port.clone()];
+    args.extend(scratch_serve_args(&dir));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = xt_refused(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&format!("port {port} is already in use")),
+        "{stderr}"
+    );
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tokens_generate_mints_every_name_it_can_use() {
+    let dir = scratch("tokens");
+    let config = dir.join("config.json");
+    let config = config.to_str().unwrap();
+    let tokens = |out: &std::process::Output| -> usize {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .count()
+    };
+    let list =
+        || String::from_utf8_lossy(&xt(&["tokens", "list", "--config", config]).stdout).to_string();
+
+    let out = xt(&[
+        "tokens", "generate", "Alice", "Bob", " Carol ", "--config", config,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(tokens(&out), 3);
+    let listed = list();
+    assert!(listed.lines().any(|l| l.starts_with("Carol  ")), "{listed}");
+
+    // A name region ingest would refuse stops the run before anything is written.
+    for bad in ["bad/name", "", ".Floodgate", "José"] {
+        let out = xt(&["tokens", "generate", "Dave", bad, "--config", config]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(!list().contains("Dave"), "{bad:?}");
+    }
+
+    let out = xt(&["tokens", "generate", "Alice", "--config", config]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("replaced Alice's existing token — the old one stopped working"),
+        "{out:?}"
+    );
+
+    let out = xt(&["tokens", "revoke", "Alice", "Bob", "--config", config]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = list();
+    assert!(
+        !listed.contains("Alice") && !listed.contains("Bob"),
+        "{listed}"
+    );
+    let out = xt(&["tokens", "revoke", "Carol", "Nobody", "--config", config]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!list().contains("Carol"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A valid, tiny 7.8 region stream: header plus one chunk of absent tiles.
+fn empty_region() -> Vec<u8> {
+    let mut s = vec![0xFFu8];
+    s.extend_from_slice(&((7i32 << 16) | 8).to_be_bytes());
+    s.push(0x00);
+    s.extend(std::iter::repeat_n(0xFFu8, 16 * 4));
+    s
+}
+
+/// A finished merge has to say what the output is for: the last step — getting
+/// it into the game — is the one nobody can guess. A dry run has nothing to
+/// install, and a unit row names its world, since several pairs share a table.
+#[test]
+fn merge_ends_by_saying_how_to_use_the_output() {
+    let dir = scratch("merge-hint");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    for (root, name) in [(&a, "0_0.xaero"), (&b, "1_0.xaero")] {
+        let map = root.join("world-map/Multiplayer_test/null/mw$default");
+        std::fs::create_dir_all(&map).expect("scratch world");
+        std::fs::write(map.join(name), empty_region()).unwrap();
+    }
+    let args = [
+        "merge",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ];
+    let dry = xt(&args);
+    let text = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert_eq!(dry.status.code(), Some(0), "{dry:?}");
+    assert!(text.contains("Multiplayer_test/null/mw$default"), "{text}");
+    assert!(text.contains("DRY RUN"), "{text}");
+    assert!(!text.contains("To play on the merged map"), "{text}");
+
+    let applied = xt(&[&args[..], &["--apply"]].concat());
+    let text = String::from_utf8_lossy(&applied.stdout).into_owned();
+    assert_eq!(applied.status.code(), Some(0), "{applied:?}");
+    assert!(text.contains("total region files out: 2"), "{text}");
+    let hint = format!(
+        "To play on the merged map: close the game, then replace each world folder in\n\
+         .minecraft/xaero/world-map/ and .minecraft/xaero/minimap/ with its copy from\n\
+         {} (keep the old folders as a backup).\n",
+        out.display()
+    );
+    assert!(text.ends_with(&hint), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A conflict where one side could not be read still ends with that
+/// coordinate in OUT — the other side's file. That is not a clean merge, and
+/// the exit status says so, but it is not a hole either and must not be
+/// reported as one.
+#[test]
+fn merge_tells_a_kept_side_from_a_missing_region() {
+    let dir = scratch("merge-kept");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    for (root, name, bytes) in [
+        (&a, "0_0.xaero", empty_region()),
+        (&b, "0_0.zip", Vec::new()),
+    ] {
+        let map = root.join("world-map/Multiplayer_test/null/mw$default");
+        std::fs::create_dir_all(&map).expect("scratch world");
+        std::fs::write(map.join(name), bytes).unwrap();
+    }
+    let run = xt(&[
+        "merge",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--apply",
+    ]);
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(
+        stdout.contains("! 0_0: B side unreadable, copied A"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("total region files out: 1"), "{stdout}");
+    assert!(
+        stderr.contains("1 region(s) could not be merged, one side's file was kept as it is"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("OUT is incomplete"), "{stderr}");
+    assert!(!stdout.contains("To play on the merged map"), "{stdout}");
+    assert!(
+        out.join("world-map/Multiplayer_test/null/mw$default/0_0.xaero")
+            .is_file()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--compat` reaches the merger and the report says what it did.
+#[test]
+fn merge_compat_reports_the_regions_it_reencoded() {
+    const MAJOR8: &[u8] =
+        include_bytes!("../../xaero-core/tests/fixtures/major8/v8.8_null_-6_1.zip");
+    let dir = scratch("merge-compat");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    for (root, name, bytes) in [
+        (&a, "-6_1.zip", MAJOR8.to_vec()),
+        (&b, "1_0.xaero", empty_region()),
+    ] {
+        let map = root.join("world-map/Multiplayer_test/null/mw$default");
+        std::fs::create_dir_all(&map).expect("scratch world");
+        std::fs::write(map.join(name), bytes).unwrap();
+    }
+    let args = [
+        "merge",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--compat",
+    ];
+    let dry = xt(&args);
+    let text = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert_eq!(dry.status.code(), Some(0), "{dry:?}");
+    assert!(
+        text.contains("8.x regions to re-encode as 7.8 (--compat): 1"),
+        "{text}"
+    );
+
+    let applied = xt(&[&args[..], &["--apply"]].concat());
+    let text = String::from_utf8_lossy(&applied.stdout).into_owned();
+    assert_eq!(applied.status.code(), Some(0), "{applied:?}");
+    assert!(
+        text.contains("8.x regions re-encoded as 7.8 (--compat): 1"),
+        "{text}"
+    );
+    let written = out.join("world-map/Multiplayer_test/null/mw$default/-6_1.zip");
+    let probe = xt(&[
+        "render-region",
+        written.to_str().unwrap(),
+        "-o",
+        dir.join("probe.png").to_str().unwrap(),
+    ]);
+    assert!(probe.status.success(), "{probe:?}");
+    let described = String::from_utf8_lossy(&probe.stderr).into_owned();
+    assert!(described.contains(": v7.8 "), "{described}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `db-merge -o` names the output whatever the user likes, and a file a friend
+/// sent rarely keeps its name: the rule still has to follow what the base is.
+/// LavaColumns stores a column height where every other module stores a time.
+#[test]
+#[ignore = "requires corpus (XAERO_CORPUS)"]
+fn db_merge_into_a_copy_keeps_the_lava_rule() {
+    let corpus = test_support::corpus_root().expect("XAERO_CORPUS");
+    let dir = scratch("dbmerge-lava");
+    let db = "world-map/Multiplayer_2b2t/XaeroPlusLavaColumns.db";
+    let base = dir.join("XaeroPlusLavaColumns.db");
+    let src = dir.join("lava-from-bob.db");
+    std::fs::copy(corpus.join("xaero1.21.8").join(db), &base).unwrap();
+    std::fs::copy(corpus.join("xaero1.21.4").join(db), &src).unwrap();
+    let merged = dir.join("Merged.db");
+    let run = xt(&[
+        "db-merge",
+        base.to_str().unwrap(),
+        src.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+        "--apply",
+    ]);
+    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(text.contains("overlaps keep the tallest column"), "{text}");
+    assert!(merged.is_file());
+
+    // The same inputs as a dry run, read back as JSON.
+    let other = dir.join("Other.db");
+    let run = xt(&[
+        "db-merge",
+        base.to_str().unwrap(),
+        src.to_str().unwrap(),
+        "-o",
+        other.to_str().unwrap(),
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&run.stdout).expect("db-merge json");
+    assert_eq!(v["overlap_rule"], "tallest");
+    assert!(!other.exists(), "a dry run writes nothing");
+    let _ = std::fs::remove_dir_all(&dir);
 }

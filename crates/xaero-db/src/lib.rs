@@ -15,7 +15,7 @@ pub mod merge;
 pub mod pearls;
 pub mod vault;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -345,6 +345,15 @@ pub fn open_readonly(path: &Path) -> Result<HighlightDb, String> {
     })
 }
 
+/// True when the database at `path` opens read-only and passes SQLite's own
+/// `quick_check`. That reads every page, so it is for failure paths.
+pub fn is_intact(path: &Path) -> bool {
+    open_conn_readonly(path).is_ok_and(|conn| {
+        conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|s| s == "ok")
+    })
+}
+
 /// Read-only connection with the pragmas every reader in this crate wants.
 pub(crate) fn open_conn_readonly(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
@@ -356,6 +365,107 @@ pub(crate) fn open_conn_readonly(path: &Path) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     let _ = conn.pragma_update(None, "query_only", 1);
     Ok(conn)
+}
+
+/// `path` with `suffix` appended to its file name: where SQLite keeps the
+/// `-wal`, `-shm` and `-journal` sidecars of a database.
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// True when the sidecar exists and holds anything.
+fn sidecar_pending(path: &Path, suffix: &str) -> bool {
+    std::fs::metadata(sidecar(path, suffix)).is_ok_and(|m| m.len() > 0)
+}
+
+/// True when `db` has rows that exist only in its `-wal`: the main file alone
+/// is then not the whole database.
+pub fn has_wal_rows(db: &Path) -> bool {
+    sidecar_pending(db, "-wal")
+}
+
+/// Removes a database file together with its sidecars. Nothing there to
+/// remove is not an error.
+fn remove_db_files(path: &Path) -> Result<(), String> {
+    for p in [
+        path.to_path_buf(),
+        sidecar(path, "-wal"),
+        sidecar(path, "-shm"),
+        sidecar(path, "-journal"),
+    ] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove {}: {e}", p.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Copies the database at `src` to `dest` as one self-contained file.
+///
+/// A WAL-mode database keeps its newest rows in `<src>-wal` until a
+/// checkpoint folds them into the main file, and a writer that is still
+/// running — or was killed — leaves them there: copying the `.db` alone drops
+/// them without a sign. When that sidecar holds anything the copy is taken
+/// through SQLite instead (`VACUUM INTO` on a read-only handle: one consistent
+/// snapshot, and no checkpoint of the source). Otherwise a plain file copy is
+/// exact, and far cheaper on a multi-gigabyte database.
+///
+/// Whatever is at `dest` is replaced together with its own sidecars — a
+/// `-wal` left behind by an interrupted run would be replayed over the fresh
+/// file — and the result is writable by its owner even when `src` is not.
+pub fn snapshot_db(src: &Path, dest: &Path) -> Result<(), String> {
+    if let (Ok(s), Ok(d)) = (src.canonicalize(), dest.canonicalize()) {
+        if s == d {
+            return Err(format!("refusing to copy {} onto itself", src.display()));
+        }
+    }
+    remove_db_files(dest)?;
+    if has_wal_rows(src) {
+        // Not `open_conn_readonly`: its `query_only` refuses VACUUM.
+        let conn = Connection::open_with_flags(
+            src,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open {}: {e}", src.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| e.to_string())?;
+        let target = dest
+            .to_str()
+            .ok_or_else(|| format!("{} is not valid UTF-8", dest.display()))?;
+        return conn
+            .execute("VACUUM INTO ?1", [target])
+            .map(|_| ())
+            .map_err(|e| {
+                let _ = remove_db_files(dest);
+                format!("snapshot {} -> {}: {e}", src.display(), dest.display())
+            });
+    }
+    std::fs::copy(src, dest).map_err(|e| {
+        let _ = remove_db_files(dest);
+        format!("copy {} -> {}: {e}", src.display(), dest.display())
+    })?;
+    // A copy carries the source's mode, and a source on read-only media has
+    // no write bit to carry.
+    let mut perms = std::fs::metadata(dest)
+        .map_err(|e| format!("stat {}: {e}", dest.display()))?
+        .permissions();
+    if perms.readonly() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(perms.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(dest, perms)
+            .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+    }
+    Ok(())
 }
 
 /// XaeroPlus's `V1ToV2Migration` rebuilds each table through a
@@ -377,6 +487,69 @@ pub(crate) fn attach_uri(path: &std::path::Path) -> String {
         .replace('#', "%23")
         .replace('?', "%3F");
     format!("file:{p}?mode=ro")
+}
+
+/// Whether a failed read-only open may be retried with `immutable=1`.
+///
+/// A WAL-mode database cannot be read without its `-shm`, which SQLite has to
+/// create when the last writer closed cleanly — and cannot, in a folder that
+/// is not writable (a read-only mount, someone else's files). `immutable`
+/// reads the main file alone, taking no locks and no sidecars, which is right
+/// only while no sidecar holds anything the main file lacks.
+fn may_open_immutable(err: &rusqlite::Error, path: &Path) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+            )
+    ) && !sidecar_pending(path, "-wal")
+        && !sidecar_pending(path, "-journal")
+}
+
+/// Read-only connection for a dry run's destination, which may be a source
+/// file used for counting and so may sit in a folder that cannot be written.
+pub(crate) fn open_dry_run(path: &Path) -> Result<Connection, String> {
+    // Opening is lazy: the first read is what finds out whether the file can
+    // be read at all, and it must fail here rather than in a later statement.
+    let open = |target: &Path| -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(
+            target,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        Ok(conn)
+    };
+    open(path)
+        .or_else(|e| {
+            if may_open_immutable(&e, path) {
+                open(Path::new(&format!("{}&immutable=1", attach_uri(path))))
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|e| format!("open {}: {e}", path.display()))
+}
+
+/// Attaches `source` read-only as `alias`. Sources are never written.
+pub(crate) fn attach_readonly(conn: &Connection, source: &Path, alias: &str) -> Result<(), String> {
+    let attach = |uri: &str| conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [uri]);
+    let uri = attach_uri(source);
+    attach(&uri)
+        .or_else(|e| {
+            if may_open_immutable(&e, source) {
+                attach(&format!("{uri}&immutable=1"))
+            } else {
+                Err(e)
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("attach {}: {e}", source.display()))
 }
 
 pub(crate) fn inspect(conn: &Connection) -> Result<(u32, MetadataShape, Vec<String>), String> {
@@ -748,6 +921,156 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Adds one overworld row per value of `rows` to a v2 highlight table,
+    /// creating the table first if it is not there.
+    fn write_rows(conn: &Connection, rows: std::ops::Range<i32>) {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS \"minecraft:overworld\" (x INTEGER, z INTEGER, \
+             foundTime INTEGER, PRIMARY KEY (x, z)) WITHOUT ROWID",
+        )
+        .unwrap();
+        for i in rows {
+            conn.execute(
+                "INSERT INTO \"minecraft:overworld\" VALUES (?1, ?1, 1000)",
+                [i],
+            )
+            .unwrap();
+        }
+    }
+
+    /// WAL mode with checkpointing off: every row written stays in `-wal`
+    /// until the connection is closed, as with a game that is still running.
+    fn open_wal_writer(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn
+    }
+
+    fn overworld_rows(path: &Path) -> u64 {
+        open_readonly(path)
+            .unwrap()
+            .count("minecraft:overworld")
+            .unwrap()
+    }
+
+    #[test]
+    fn snapshot_carries_rows_still_in_the_wal() {
+        let dir = scratch("snapwal");
+        let src = dir.join("XaeroPlusNewChunks.db");
+        let writer = open_wal_writer(&src);
+        write_rows(&writer, 0..300);
+        let wal = sidecar(&src, "-wal");
+        let wal_before = std::fs::read(&wal).unwrap();
+        assert!(
+            !wal_before.is_empty(),
+            "the rows should still be in the WAL"
+        );
+
+        // What copying the `.db` alone takes: a database without the table.
+        let plain = dir.join("plain.db");
+        std::fs::copy(&src, &plain).unwrap();
+        assert!(open_readonly(&plain).unwrap().tables.is_empty());
+
+        let dest = dir.join("snapshot.db");
+        snapshot_db(&src, &dest).unwrap();
+        assert_eq!(overworld_rows(&dest), 300);
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            wal_before,
+            "a snapshot must not checkpoint the source"
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_replaces_a_destination_and_its_stale_wal() {
+        let dir = scratch("snapstale");
+        let src = dir.join("XaeroPlusNewChunks.db");
+        write_rows(&Connection::open(&src).unwrap(), 0..2);
+        assert!(!sidecar_pending(&src, "-wal"));
+
+        // A destination left by a killed run: the same file with more rows
+        // committed to a WAL that nothing ever checkpointed.
+        let dest = dir.join("out.db");
+        std::fs::copy(&src, &dest).unwrap();
+        let killed = open_wal_writer(&dest);
+        write_rows(&killed, 2..7);
+        std::mem::forget(killed);
+        assert!(sidecar_pending(&dest, "-wal"));
+
+        snapshot_db(&src, &dest).unwrap();
+        assert!(!sidecar(&dest, "-wal").exists() && !sidecar(&dest, "-shm").exists());
+        assert_eq!(
+            overworld_rows(&dest),
+            2,
+            "the stale WAL was replayed over the fresh copy"
+        );
+
+        // Never onto itself: that would remove the only copy first.
+        let err = snapshot_db(&src, &src).unwrap_err();
+        assert!(err.contains("onto itself"), "{err}");
+        assert_eq!(overworld_rows(&src), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_of_a_read_only_file_can_be_merged_into() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("snapro");
+        let src = dir.join("XaeroPlusNewChunks.db");
+        write_rows(&Connection::open(&src).unwrap(), 0..2);
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let dest = dir.join("out.db");
+        snapshot_db(&src, &dest).unwrap();
+        write_rows(&Connection::open(&dest).unwrap(), 2..3);
+        assert_eq!(overworld_rows(&dest), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A WAL-mode database whose writer closed cleanly has no `-shm`, and a
+    /// reader has to create one — which a folder that cannot be written (a
+    /// read-only mount, a friend's files) does not allow. A dry run has to
+    /// read both the base and the sources there all the same.
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_reads_wal_databases_in_a_read_only_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("rodir");
+        let folder = dir.join("friend");
+        std::fs::create_dir_all(&folder).unwrap();
+        let base = folder.join("XaeroPlusPortals.db");
+        let other = folder.join("other-XaeroPlusPortals.db");
+        for (path, rows) in [(&base, 0..3), (&other, 2..6)] {
+            let conn = Connection::open(path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            write_rows(&conn, rows);
+        }
+        assert!(!sidecar(&base, "-wal").exists() && !sidecar(&base, "-shm").exists());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes wherever it likes; the premise only holds for a user.
+        let enforced = std::fs::File::create(folder.join("probe")).is_err();
+        let plain = open_readonly(&base).map(|_| ());
+        let highlights = merge::merge_into(&base, &[&other], false);
+        let drawings = drawing::merge_into(&base, &[&other], false);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if enforced {
+            assert!(plain.is_err(), "premise: a plain read-only open fails here");
+        }
+        let report = highlights.unwrap();
+        let t = &report.tables[0];
+        assert_eq!((t.dest_rows_before, t.source_rows, t.overlap), (3, 4, 1));
+        drawings.unwrap();
+        assert!(
+            !sidecar(&base, "-shm").exists() && !sidecar(&other, "-shm").exists(),
+            "nothing may be created beside a source"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

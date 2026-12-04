@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>XaeroTools</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%234f8ef7' fill-rule='evenodd' d='M8 1a5 5 0 0 0-5 5c0 3.7 5 9 5 9s5-5.3 5-9a5 5 0 0 0-5-5zm0 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z'/%3E%3C/svg%3E" />
-    <script type="module" crossorigin src="./assets/index-SzHFUmzj.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DGWX6P0B.css">
+    <script type="module" crossorigin src="./assets/index-DDvNfqI_.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BP7AYC2A.css">
   </head>
   <body>
     <div id="app">
@@ -50,11 +50,12 @@
       </div>
 
       <div class="float-panel" id="panel-share" data-title="Live share" hidden>
-        <label>Server URL (paste into the companion addon)</label>
+        <label id="share-url-label">Address for friends (paste into the companion addon)</label>
         <div class="goto-row">
           <input id="share-url" readonly spellcheck="false" />
-          <button id="share-url-copy" title="Copy the URL">Copy</button>
+          <button id="share-url-copy" title="Copy the address">Copy</button>
         </div>
+        <div class="muted" id="share-reach-note" hidden></div>
         <div class="fp-group" id="share-tokens-group" hidden>
           <label>Player tokens</label>
           <ul id="token-list"></ul>
@@ -75,16 +76,18 @@
         </div>
         <div class="fp-group" id="share-lan-note" hidden>
           <span class="muted">
-            Token management is local-only — generate tokens on the server box
-            (open this map there, or run <code>xaerotools tokens generate</code>).
+            Tokens are made on the server box, in a terminal:
+            <code>xaerotools tokens generate &lt;account&gt;</code> — add the same
+            <code>--config PATH</code> the server was started with, if it was. The
+            running server picks a new token up within a second.
           </span>
         </div>
         <div class="fp-group">
           <label>How it works</label>
           <ol class="muted share-howto">
             <li>Install the XaeroTools Companion addon (Meteor Client).</li>
-            <li>Enable <b>XaeroTools&nbsp;Sync</b>, paste the URL and a token.</li>
-            <li><code>.xt sync</code> once uploads the whole local map; new mapping streams automatically.</li>
+            <li>Open the <b>XaeroTools</b> tab in Meteor's top bar, paste the address and a token, turn on <b>enabled</b>.</li>
+            <li>In game, <code>.xt sync</code> once uploads that world's whole map; new mapping streams automatically.</li>
           </ol>
           <div class="muted" id="share-ingest-dir"></div>
           <div class="muted">
@@ -230,6 +233,7 @@
       <footer id="statusbar">
         <span id="coords">X: – Z: –</span>
         <span id="tile-loading" hidden>rendering tiles…</span>
+        <span id="live-state" hidden></span>
         <span id="map-name"></span>
       </footer>
     </div>

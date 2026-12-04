@@ -36,8 +36,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rusqlite::{Connection, OpenFlags};
+use xaero_core::naming::Dimension;
 
-use crate::ingest::safe_segment;
+use crate::ingest::{safe_segment, BAD_WORLD_NAME};
 use crate::live::{bucket_allow, Bucket};
 use crate::{now_ms, AppState};
 
@@ -53,6 +54,10 @@ const RATE_PER_SEC: f64 = 4.0;
 const RATE_BURST: f64 = 12.0;
 /// |x|/|z| cap in chunks: the world border with slack.
 const CHUNK_COORD_CAP: u32 = 2_600_000;
+/// 2010-01-01 in unix ms, before any server this can map. A `foundTime`
+/// below it is a broken clock or a zeroed field, and under oldest-wins it
+/// would beat every true sighting of that chunk forever.
+const FOUND_TIME_MIN: i64 = 1_262_304_000_000;
 
 /// The databases a client may sync: every known highlight module whose value
 /// column is a **timestamp**.
@@ -99,7 +104,7 @@ fn safe_dim_key(s: &str) -> bool {
 
 fn validate(q: &HighlightQuery) -> Result<(), &'static str> {
     if !safe_segment(&q.world) {
-        return Err("bad world folder name");
+        return Err(BAD_WORLD_NAME);
     }
     if !SYNCABLE.contains(&q.db.as_str()) {
         return Err("that database is not syncable");
@@ -146,6 +151,9 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<HighlightRow>, &'static str
         // sends it is exactly the one this check exists for.
         if x.unsigned_abs() > CHUNK_COORD_CAP || z.unsigned_abs() > CHUNK_COORD_CAP {
             return Err("chunk coordinates out of range");
+        }
+        if v < FOUND_TIME_MIN {
+            return Err("foundTime out of range");
         }
         out.push((x, z, v));
     }
@@ -200,13 +208,52 @@ fn open_v2(path: &Path, table: &str) -> Result<(Connection, bool), String> {
     Ok((conn, !existed))
 }
 
-/// Upserts one batch. Returns how many rows were new or moved the value, and
-/// whether the dimension's table had to be created.
+/// The world-map folder of dimension key `dim`, when the scanner would list
+/// that folder as this same dimension. Keys such as `mw:default` (a
+/// multiworld-looking `mw$default`) or `a:b:c` (read back as `a:b$c`) have
+/// none.
+fn dim_folder(dim: &str) -> Option<String> {
+    let parsed = match dim {
+        "minecraft:overworld" => Dimension::Overworld,
+        "minecraft:the_nether" => Dimension::Nether,
+        "minecraft:the_end" => Dimension::End,
+        other => Dimension::Custom(other.to_string()),
+    };
+    let folder = parsed.to_worldmap_folder(true);
+    let round_trips = safe_segment(&folder)
+        && Dimension::from_worldmap_folder(&folder).is_some_and(|d| d.resource_key() == dim);
+    round_trips.then_some(folder)
+}
+
+/// Gives the merged world a folder for dimension `dim` unless it already has
+/// one under any name. A highlight tile is addressed through the world's
+/// dimension list, and a dimension only enters that list as a folder; region
+/// uploads fill it in later.
+fn ensure_dim_folder(world_dir: &Path, folder: &str, dim: &str) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(world_dir).map_err(|e| format!("read {}: {e}", world_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {}: {e}", world_dir.display()))?;
+        if entry.path().is_dir()
+            && Dimension::from_worldmap_folder(&entry.file_name().to_string_lossy())
+                .is_some_and(|d| d.resource_key() == dim)
+        {
+            return Ok(());
+        }
+    }
+    let dir = world_dir.join(folder);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))
+}
+
+/// Upserts one batch, then creates `dim_folder` in the world when it has no
+/// folder of the batch's dimension. Returns how many rows were new or moved
+/// the value, and whether the dimension's table had to be created.
 fn store_rows(
     ingest_dir: &Path,
     lock: &std::sync::Mutex<()>,
     q: &HighlightQuery,
     rows: &[HighlightRow],
+    dim_folder: Option<&str>,
 ) -> Result<(usize, bool), (StatusCode, String)> {
     let path = db_path(ingest_dir, &q.world, &q.db);
     let prefers_max = xaero_db::highlight_semantics(&q.db).prefers_max();
@@ -237,6 +284,10 @@ fn store_rows(
         Ok(n)
     })()
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}")))?;
+    if let (Some(folder), Some(world_dir)) = (dim_folder, path.parent()) {
+        ensure_dim_folder(world_dir, folder, &q.dim)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
     Ok((changed, made_table))
 }
 
@@ -252,12 +303,27 @@ fn db_known(st: &AppState, q: &HighlightQuery) -> bool {
     })
 }
 
+/// Whether the world list carries a folder of this dimension in the merged
+/// world — what the viewer addresses the dimension's highlight tiles by.
+fn dim_known(st: &AppState, q: &HighlightQuery) -> bool {
+    let root = crate::canon(&st.ingest_dir.join("merged"));
+    st.worlds.read().unwrap().iter().any(|we| {
+        we.root == root
+            && we.world.id == q.world
+            && we.world.dims.iter().any(|d| {
+                d.dimension
+                    .as_ref()
+                    .is_some_and(|d| d.resource_key() == q.dim)
+            })
+    })
+}
+
 // --------------------------------------------- POST /ingest/v1/highlights --
 
 pub(crate) async fn ingest_highlights(
     State(st): State<Arc<AppState>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    Query(q): Query<HighlightQuery>,
+    Query(mut q): Query<HighlightQuery>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -280,6 +346,7 @@ pub(crate) async fn ingest_highlights(
             .into_response();
     }
     let player = auth.player;
+    st.ingest.alias_world(&mut q.world);
     if let Err(msg) = validate(&q) {
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
@@ -303,10 +370,22 @@ pub(crate) async fn ingest_highlights(
         return StatusCode::NO_CONTENT.into_response();
     }
 
-    let existed = db_path(&st.ingest_dir, &q.world, &q.db).exists();
+    // Decided by the world list, not by the file: a first batch whose request
+    // died before its rescan leaves a database on disk that the list still
+    // lacks, and every later batch has to make up for it.
+    let folder = dim_folder(&q.dim);
+    let dim_listed = folder.is_none() || dim_known(&st, &q);
+    let known = dim_listed && db_known(&st, &q);
+    let create = if dim_listed { None } else { folder.clone() };
     let st2 = st.clone();
     let stored = tokio::task::spawn_blocking(move || {
-        let out = store_rows(&st2.ingest_dir, &st2.ingest.write_lock, &q, &rows);
+        let out = store_rows(
+            &st2.ingest_dir,
+            &st2.ingest.hl_lock,
+            &q,
+            &rows,
+            create.as_deref(),
+        );
         (out, q)
     })
     .await;
@@ -335,15 +414,18 @@ pub(crate) async fn ingest_highlights(
         crate::lock_ok(&st.dbs).retain(|(_, name), _| name != &q.db);
     }
 
-    // A database the world did not have is a new overlay: the world list has
-    // to grow before the viewer can ask for its tiles. Re-checked under the
-    // gate, not merely serialized behind it — a client sweeps every syncable
-    // database in one pass, so a fresh merged tree draws a burst of `!existed`
-    // uploads that has to cost one rescan between them, not one each. Same
-    // shape as the region path's `layer_known`.
+    // A database or dimension the world did not list is a new overlay: the
+    // world list has to grow before the viewer can ask for its tiles.
+    // Re-checked under the gate, not merely serialized behind it — a client
+    // sweeps every syncable database in one pass, so a fresh merged tree
+    // draws a burst of unknown uploads that has to cost one rescan between
+    // them, not one each. Same shape as the region path's `layer_known`.
     let mut rescanned = false;
-    if !existed {
-        rescanned = crate::ingest::rescan_for_upload(&st, || !db_known(&st, &q)).await;
+    if !known {
+        rescanned = crate::ingest::rescan_for_upload(&st, || {
+            !db_known(&st, &q) || (folder.is_some() && !dim_known(&st, &q))
+        })
+        .await;
     }
     if !rescanned && changed > 0 {
         // Our own write, announced directly rather than waiting on inotify —
@@ -377,7 +459,10 @@ mod tests {
 
     #[test]
     fn parses_valid_batches_and_rejects_junk() {
-        let rows = vec![(1, -2, 1_700_000_000_000i64), (-2_600_000, 2_600_000, 0)];
+        let rows = vec![
+            (1, -2, 1_700_000_000_000i64),
+            (-2_600_000, 2_600_000, FOUND_TIME_MIN),
+        ];
         assert_eq!(parse_batch(&batch(&rows)).unwrap(), rows);
         assert!(parse_batch(b"nope").is_err());
         let mut short = batch(&rows);
@@ -387,8 +472,60 @@ mod tests {
         wrong_version[4] = 2;
         assert!(parse_batch(&wrong_version).is_err());
         // Coordinates past the world border are a broken client, not data.
-        assert!(parse_batch(&batch(&[(9_000_000, 0, 1)])).is_err());
-        assert!(parse_batch(&batch(&[(i32::MIN, 0, 1)])).is_err());
+        let t = 1_700_000_000_000i64;
+        assert!(parse_batch(&batch(&[(9_000_000, 0, t)])).is_err());
+        assert!(parse_batch(&batch(&[(i32::MIN, 0, t)])).is_err());
+        // A zeroed or 1970 clock would win oldest-wins against every real
+        // sighting forever.
+        for v in [0, -5, 5_000, FOUND_TIME_MIN - 1] {
+            assert!(parse_batch(&batch(&[(1, 1, v)])).is_err(), "foundTime {v}");
+        }
+    }
+
+    #[test]
+    fn a_dimension_folder_is_made_only_for_a_key_the_scanner_reads_back() {
+        assert_eq!(dim_folder("minecraft:overworld").as_deref(), Some("null"));
+        assert_eq!(dim_folder("minecraft:the_nether").as_deref(), Some("DIM-1"));
+        assert_eq!(
+            dim_folder("minecraft:worlds/2b2t/2b2t_1").as_deref(),
+            Some("minecraft$worlds%2b2t%2b2t_1")
+        );
+        // A multiworld-looking folder, a second colon, a hidden folder.
+        for key in ["mw:default", "a:b:c", ".a:b"] {
+            assert_eq!(dim_folder(key), None, "{key}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("xt-hl-dims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock = std::sync::Mutex::new(());
+        let q = |dim: &str| HighlightQuery {
+            world: "W".into(),
+            db: "XaeroPlusPortals.db".into(),
+            dim: dim.into(),
+        };
+        let t = 1_700_000_000_000i64;
+        let world = dir.join("merged/world-map/W");
+        store_rows(
+            &dir,
+            &lock,
+            &q("minecraft:the_nether"),
+            &[(1, 1, t)],
+            Some("DIM-1"),
+        )
+        .unwrap();
+        assert!(world.join("DIM-1").is_dir());
+        // An overworld folder under XaeroPlus's other name is that dimension.
+        std::fs::create_dir(world.join("DIM0")).unwrap();
+        store_rows(
+            &dir,
+            &lock,
+            &q("minecraft:overworld"),
+            &[(1, 1, t)],
+            Some("null"),
+        )
+        .unwrap();
+        assert!(!world.join("null").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -463,16 +600,16 @@ mod tests {
         };
         // The first write of a dimension creates its table; later ones do not.
         assert_eq!(
-            store_rows(&dir, &lock, &q, &[(5, 6, 2000)]).unwrap(),
+            store_rows(&dir, &lock, &q, &[(5, 6, 2000)], None).unwrap(),
             (1, true)
         );
         // Older sighting of the same chunk wins; the newer one changes nothing.
         assert_eq!(
-            store_rows(&dir, &lock, &q, &[(5, 6, 1000)]).unwrap(),
+            store_rows(&dir, &lock, &q, &[(5, 6, 1000)], None).unwrap(),
             (1, false)
         );
         assert_eq!(
-            store_rows(&dir, &lock, &q, &[(5, 6, 3000)]).unwrap(),
+            store_rows(&dir, &lock, &q, &[(5, 6, 3000)], None).unwrap(),
             (0, false)
         );
         // A second dimension in the same file reports its table as new, which
@@ -482,7 +619,7 @@ mod tests {
             ..q.clone()
         };
         assert_eq!(
-            store_rows(&dir, &lock, &nether, &[(1, 1, 5000)]).unwrap(),
+            store_rows(&dir, &lock, &nether, &[(1, 1, 5000)], None).unwrap(),
             (1, true)
         );
 

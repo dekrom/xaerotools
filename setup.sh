@@ -18,7 +18,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   if [ -x "$HOME/.cargo/bin/cargo" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
   else
-    say "Rust not found — installing via rustup (user-local, ~1 min)"
+    say "Rust not found — downloading the rustup installer from https://sh.rustup.rs and running it (user-local, ~1 min)"
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
@@ -46,7 +46,11 @@ cargo build --release -p xaerotools
 # 3. Self-check against the sample corpus when it's next to the repo.
 if [ -d "../sample data" ]; then
   say "sample data found — running the format round-trip self-check"
-  cargo test -p xaero-core --release --test corpus 2>/dev/null | grep -E "test result" || true
+  # The corpus tests are #[ignore]d and find the corpus only through
+  # XAERO_CORPUS; without both, this step compiles and then tests nothing.
+  XAERO_CORPUS="$(cd .. && pwd)/sample data" \
+    cargo test -p xaero-core --release --test corpus -- --ignored \
+    || die "codec self-check failed — see the test output above"
 fi
 
 BIN="$(pwd)/target/release/xaerotools"

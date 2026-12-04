@@ -21,6 +21,7 @@ if (-not $cargo) {
         $rustup = "$env:TEMP\rustup-init.exe"
         Invoke-WebRequest -Uri "https://win.rustup.rs/x86_64" -OutFile $rustup
         & $rustup --profile minimal
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     }
 }
@@ -54,11 +55,21 @@ if ($rustHost -like "*-msvc") {
 # 3. Build.
 Say "building XaeroTools (release)..."
 cargo build --release -p xaerotools
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 4. Self-check against the sample corpus when it's next to the repo.
 if (Test-Path "..\sample data") {
     Say "sample data found - running the format round-trip self-check"
-    cargo test -p xaero-core --release --test corpus 2>$null | Select-String "test result"
+    # The corpus tests are #[ignore]d and find the corpus only through
+    # XAERO_CORPUS; without both, this step compiles and then tests nothing.
+    # No stderr redirect: under ErrorActionPreference Stop, Windows PowerShell
+    # 5.1 turns cargo's first redirected stderr line into a terminating error.
+    $env:XAERO_CORPUS = (Resolve-Path "..\sample data").Path
+    cargo test -p xaero-core --release --test corpus -- --ignored
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "==> codec self-check failed - see the test output above" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
 }
 
 $bin = Join-Path (Get-Location) "target\release\xaerotools.exe"

@@ -8,8 +8,9 @@
 //! game world and POSTs batches of them; the server keeps a bounded in-memory
 //! canvas per dimension and serves it as its own tile layer, which the viewer
 //! draws above the map. When the real region file arrives via
-//! `/ingest/v1/region`, the chunks it covers are dropped from the canvas — the
-//! authoritative imagery replaces the preview.
+//! `/ingest/v1/region`, the chunks it holds are dropped from the canvas — the
+//! authoritative imagery replaces the preview. A chunk no upload replaces ages
+//! out after `CHUNK_TTL_MS`.
 //!
 //! Everything here is memory-only: a restart starts blank, and nothing is
 //! ever written to disk.
@@ -18,52 +19,78 @@
 //!   "XTPV" u8 version=1 u16 count, then count x { i32 cx, i32 cz,
 //!   512 bytes: 16x16 RGB565 pixels, row-major (index = z*16 + x) }.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use crate::live::{bucket_allow, normalize_dim, Bucket};
+use crate::live::{bucket_allow, normalize_dim, Bucket, EVENT_REGION_CAP};
 use crate::{encode_png, now_ms, AppState, TILE};
 
 /// Chunks per batch (a client scan pass sends at most this many).
 pub(crate) const BATCH_MAX: usize = 256;
 /// 4 magic + 1 version + 2 count + BATCH_MAX entries.
 pub(crate) const PREVIEW_BODY_MAX: usize = 7 + BATCH_MAX * (8 + 512);
-/// Total chunks kept per dimension; oldest-inserted evict first. At ~520 B a
-/// chunk this bounds a dimension's canvas to ~160 MB, and a chunk that gets
-/// covered by a real region upload leaves long before the cap matters.
+/// Total chunks kept per dimension; the least recently sent evict first. At
+/// ~520 B a chunk this bounds a dimension's canvas to ~160 MB, and a chunk
+/// that gets covered by a real region upload leaves long before the cap
+/// matters.
 const CANVAS_CAP: usize = 300_000;
+/// How long a chunk stays once no batch sends it again. The region upload
+/// that replaces it normally lands within a minute or two — Xaero saves
+/// within 60 s, the addon waits for the file to settle and retries a few
+/// times, and keeps watching a region it left for ten minutes. A chunk whose
+/// region never comes (uploads off, a cave layer that is not shared) must not
+/// cover the real map for the rest of the server's uptime.
+const CHUNK_TTL_MS: u64 = 30 * 60 * 1000;
+/// How often the canvases are swept for chunks past `CHUNK_TTL_MS`.
+const EXPIRE_EVERY: Duration = Duration::from_secs(60);
+/// Canvases never given up to make room for another dimension.
+const VANILLA_DIMS: [&str; 3] = [
+    "minecraft:overworld",
+    "minecraft:the_nether",
+    "minecraft:the_end",
+];
 /// Uploads per second per player (each carries up to BATCH_MAX chunks).
 const RATE_PER_SEC: f64 = 4.0;
 const RATE_BURST: f64 = 8.0;
 /// |cx|/|cz| cap: the world border in chunks, with slack.
-const CHUNK_COORD_CAP: i32 = 2_600_000;
+const CHUNK_COORD_CAP: u32 = 2_600_000;
 /// Distinct dimension canvases held at once. A dimension is any well-formed
 /// `namespace:path`, so without a cap one client could allocate canvases until
 /// memory ran out; sixteen covers the vanilla three plus any modded server.
+/// When all are taken, a new dimension takes the slot of an empty canvas, or
+/// else of the non-vanilla one written longest ago.
 const MAX_DIMS: usize = 16;
-/// Evicted chunks leave their key in `order`; past this many ghosts it is
-/// rebuilt from the live set instead of growing for the rest of the session.
+/// Removed and re-sent chunks leave stale entries in `order`; past this many
+/// ghosts it is rebuilt from the live set instead of growing for the rest of
+/// the session.
 const GHOST_SLACK: usize = 65_536;
 
 /// One chunk's preview: 16x16 RGB565 plus its average color for far zooms.
 struct ChunkPix {
     pix: Box<[u8; 512]>,
     avg: [u8; 3],
+    /// When this chunk last arrived (unix ms).
+    seen_ms: u64,
 }
 
 #[derive(Default)]
 struct DimCanvas {
     chunks: HashMap<(i32, i32), ChunkPix>,
-    /// Insertion order for the eviction cap (pushed on first insert only).
-    order: VecDeque<(i32, i32)>,
+    /// Every arrival in order, with its `seen_ms`: the front is the chunk
+    /// sent longest ago, for the cap and the expiry. An entry whose stamp is
+    /// no longer its chunk's (re-sent since, or removed) is a ghost.
+    order: VecDeque<((i32, i32), u64)>,
     /// Bumped on every mutation; the preview tiles' cache validator.
     gen: u64,
+    /// When a batch last landed here (unix ms).
+    last_write_ms: u64,
 }
 
 impl DimCanvas {
@@ -77,6 +104,80 @@ impl DimCanvas {
             ..Default::default()
         }
     }
+
+    fn put(&mut self, key: (i32, i32), pix: Box<[u8; 512]>, avg: [u8; 3], seen_ms: u64) {
+        self.chunks.insert(key, ChunkPix { pix, avg, seen_ms });
+        self.order.push_back((key, seen_ms));
+    }
+
+    /// Whether an `order` entry is still its chunk's latest arrival.
+    fn is_live(&self, key: &(i32, i32), stamp: u64) -> bool {
+        self.chunks.get(key).is_some_and(|c| c.seen_ms == stamp)
+    }
+
+    fn prune_ghosts(&mut self) {
+        if self.order.len() > self.chunks.len() + GHOST_SLACK {
+            let DimCanvas { chunks, order, .. } = self;
+            order.retain(|(k, stamp)| chunks.get(k).is_some_and(|c| c.seen_ms == *stamp));
+        }
+    }
+}
+
+/// Chunks of one region: bit `z` of word `x` is the region's chunk (x, z).
+pub(crate) type ChunkMask = [u32; 32];
+
+/// The chunks of `region` that hold a tile — what an upload of it replaces in
+/// the canvas. A chunk listed twice counts as its last record, the one the
+/// game loads.
+pub(crate) fn chunk_mask(region: &xaero_core::Region) -> ChunkMask {
+    let mut mask = [0u32; 32];
+    for (marker, chunk) in &region.chunks {
+        // The decoder refuses markers with bit 3 or 7 set.
+        let (cx, cz) = (((marker >> 4) & 7) as usize, (marker & 7) as usize);
+        for (i, tile) in chunk.tiles.iter().take(16).enumerate() {
+            let (x, bit) = (cx * 4 + i / 4, 1u32 << (cz * 4 + i % 4));
+            if tile.is_some() {
+                mask[x] |= bit;
+            } else {
+                mask[x] &= !bit;
+            }
+        }
+    }
+    mask
+}
+
+/// Makes room for a canvas of `dim` when every slot is taken: empty canvases
+/// go first, then the non-vanilla canvas written longest ago. Returns the
+/// dropped canvas that still held chunks, whose viewers have to be told.
+fn claim_slot(
+    dims: &mut HashMap<String, DimCanvas>,
+    dim: &str,
+) -> Result<Option<String>, &'static str> {
+    if dims.contains_key(dim) || dims.len() < MAX_DIMS {
+        return Ok(None);
+    }
+    dims.retain(|_, c| !c.chunks.is_empty());
+    if dims.len() < MAX_DIMS {
+        return Ok(None);
+    }
+    let Some(victim) = dims
+        .iter()
+        .filter(|(k, _)| !VANILLA_DIMS.contains(&k.as_str()))
+        .min_by_key(|(_, c)| c.last_write_ms)
+        .map(|(k, _)| k.clone())
+    else {
+        return Err("too many preview dimensions on this server");
+    };
+    dims.remove(&victim);
+    Ok(Some(victim))
+}
+
+/// Tells viewers the canvas of `dim` changed inside `regions` (a JSON list of
+/// `[rx, rz]`, or null for all of it).
+pub(crate) fn announce(st: &AppState, dim: &str, regions: serde_json::Value) {
+    let seq = st.live.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let msg = serde_json::json!({"type": "preview", "dim": dim, "regions": regions, "v": seq});
+    let _ = st.live.tx.send(msg.to_string());
 }
 
 pub(crate) struct PreviewState {
@@ -100,17 +201,35 @@ impl PreviewState {
             .sum()
     }
 
-    /// Drops every preview chunk covered by region (rx, rz) of `dim_key` —
-    /// called when the authoritative region file lands via ingest.
-    pub(crate) fn evict_region(&self, dim_key: &str, rx: i32, rz: i32) -> bool {
+    /// Drops the preview chunks of region (rx, rz) of `dim_key` that an
+    /// authoritative region file holds (`held`), called once it has landed
+    /// via ingest. A chunk that arrived after the upload was read (`read_ms`)
+    /// shows newer terrain than the file, and the client will not send it
+    /// again while it looks the same, so it stays.
+    pub(crate) fn evict_region(
+        &self,
+        dim_key: &str,
+        rx: i32,
+        rz: i32,
+        held: &ChunkMask,
+        read_ms: u64,
+    ) -> bool {
         let mut dims = crate::lock_ok(&self.dims);
         let Some(canvas) = dims.get_mut(dim_key) else {
             return false;
         };
         let mut removed = false;
-        for cx in rx * 32..rx * 32 + 32 {
-            for cz in rz * 32..rz * 32 + 32 {
-                removed |= canvas.chunks.remove(&(cx, cz)).is_some();
+        for (x, &column) in (0i32..).zip(held.iter()) {
+            for z in (0i32..32).filter(|z| column & (1 << z) != 0) {
+                let key = (rx * 32 + x, rz * 32 + z);
+                if canvas
+                    .chunks
+                    .get(&key)
+                    .is_some_and(|c| c.seen_ms <= read_ms)
+                {
+                    canvas.chunks.remove(&key);
+                    removed = true;
+                }
             }
         }
         if removed {
@@ -118,12 +237,52 @@ impl PreviewState {
             // The keys just removed stay in `order` (a re-previewed chunk is
             // pushed again); prune them once they outnumber the slack rather
             // than on every eviction.
-            if canvas.order.len() > canvas.chunks.len() + GHOST_SLACK {
-                let DimCanvas { chunks, order, .. } = &mut *canvas;
-                order.retain(|k| chunks.contains_key(k));
-            }
+            canvas.prune_ghosts();
         }
         removed
+    }
+
+    /// Drops every chunk no batch has sent for `CHUNK_TTL_MS`. Returns each
+    /// dimension that lost any, with the regions they were in.
+    pub(crate) fn expire(&self, now_ms: u64) -> Vec<(String, HashSet<(i32, i32)>)> {
+        let horizon = now_ms.saturating_sub(CHUNK_TTL_MS);
+        let mut dims = crate::lock_ok(&self.dims);
+        let mut out = Vec::new();
+        for (dim, canvas) in dims.iter_mut() {
+            let mut regions = HashSet::new();
+            while let Some(&(key, stamp)) = canvas.order.front() {
+                if canvas.is_live(&key, stamp) {
+                    if stamp > horizon {
+                        break;
+                    }
+                    canvas.chunks.remove(&key);
+                    regions.insert((key.0.div_euclid(32), key.1.div_euclid(32)));
+                }
+                canvas.order.pop_front();
+            }
+            if !regions.is_empty() {
+                canvas.gen += 1;
+                out.push((dim.clone(), regions));
+            }
+        }
+        out
+    }
+}
+
+/// Ages chunks out of every canvas once a minute and tells viewers where.
+pub(crate) async fn expire_loop(st: Arc<AppState>) {
+    let mut tick = tokio::time::interval(EXPIRE_EVERY);
+    loop {
+        tick.tick().await;
+        for (dim, regions) in st.preview.expire(now_ms()) {
+            let list = if regions.len() <= EVENT_REGION_CAP {
+                let list: Vec<[i32; 2]> = regions.into_iter().map(|(a, b)| [a, b]).collect();
+                serde_json::json!(list)
+            } else {
+                serde_json::Value::Null
+            };
+            announce(&st, &dim, list);
+        }
     }
 }
 
@@ -161,7 +320,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<BatchEntry>, &'static str> 
         let off = 7 + i * 520;
         let cx = i32::from_le_bytes(body[off..off + 4].try_into().unwrap());
         let cz = i32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap());
-        if cx.abs() > CHUNK_COORD_CAP || cz.abs() > CHUNK_COORD_CAP {
+        // unsigned_abs, because i32::MIN.abs() overflows.
+        if cx.unsigned_abs() > CHUNK_COORD_CAP || cz.unsigned_abs() > CHUNK_COORD_CAP {
             return Err("chunk coordinates out of range");
         }
         let mut pix = Box::new([0u8; 512]);
@@ -205,17 +365,16 @@ pub(crate) async fn ingest_preview(
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
 
-    let mut regions: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-    {
+    let now = now_ms();
+    let mut regions: HashSet<(i32, i32)> = HashSet::new();
+    let dropped = {
         let mut dims = crate::lock_ok(&st.preview.dims);
-        if !dims.contains_key(&dim) && dims.len() >= MAX_DIMS {
-            return (
-                StatusCode::BAD_REQUEST,
-                "too many preview dimensions on this server",
-            )
-                .into_response();
-        }
+        let dropped = match claim_slot(&mut dims, &dim) {
+            Ok(dropped) => dropped,
+            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        };
         let canvas = dims.entry(dim.clone()).or_insert_with(DimCanvas::fresh);
+        canvas.last_write_ms = now;
         for (cx, cz, pix) in entries {
             regions.insert((cx.div_euclid(32), cz.div_euclid(32)));
             // Average of the *visible* pixels only — value 0 means "nothing
@@ -235,29 +394,28 @@ pub(crate) async fn ingest_preview(
             }
             let n = n.max(1);
             let avg = [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8];
-            if canvas
-                .chunks
-                .insert((cx, cz), ChunkPix { pix, avg })
-                .is_none()
-            {
-                canvas.order.push_back((cx, cz));
-            }
+            canvas.put((cx, cz), pix, avg, now);
         }
         while canvas.chunks.len() > CANVAS_CAP {
             match canvas.order.pop_front() {
-                Some(k) => {
-                    canvas.chunks.remove(&k);
+                Some((k, stamp)) => {
+                    if canvas.is_live(&k, stamp) {
+                        canvas.chunks.remove(&k);
+                    }
                 }
                 None => break,
             }
         }
+        canvas.prune_ghosts();
         canvas.gen += 1;
-    }
+        dropped
+    };
 
-    let seq = st.live.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(gone) = dropped {
+        announce(&st, &gone, serde_json::Value::Null);
+    }
     let list: Vec<[i32; 2]> = regions.into_iter().map(|(a, b)| [a, b]).collect();
-    let msg = serde_json::json!({"type": "preview", "dim": dim, "regions": list, "v": seq});
-    let _ = st.live.tx.send(msg.to_string());
+    announce(&st, &dim, serde_json::json!(list));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -271,37 +429,45 @@ pub(crate) async fn preview_tile(
     if !(-16..=0).contains(&z) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    // The canvas generation is the content identity: any chunk landing or
-    // being evicted bumps it. A matching If-None-Match costs no render.
-    let gen = crate::lock_ok(&st.preview.dims)
-        .get(&dim)
-        .map(|c| c.gen)
-        .unwrap_or(0);
-    let etag = format!("\"pv.{z}.{x}.{y}.{gen}\"");
-    if headers
+    let inm: Option<String> = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|c| c.trim() == etag))
-    {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+        .map(|s| s.to_string());
+    // Off the async workers, the generation read included: it takes the
+    // canvas lock, which a render holds for its whole walk.
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, String), String> {
+            // The canvas generation is the content identity: any chunk landing
+            // or being evicted bumps it. A matching If-None-Match costs no render.
+            let gen = crate::lock_ok(&st.preview.dims)
+                .get(&dim)
+                .map(|c| c.gen)
+                .unwrap_or(0);
+            let etag = format!("\"pv.{z}.{x}.{y}.{gen}\"");
+            if crate::inm_matches(&inm, &etag) {
+                return Ok((None, etag));
+            }
+            let body = match render_preview_tile(&st, &dim, z, x, y) {
+                Some(buf) => encode_png(&buf, png::DeflateCompression::FdeflateUltraFast)?,
+                None => crate::empty_tile_png().to_vec(),
+            };
+            Ok((Some(body), etag))
+        })
+        .await
+        .unwrap_or(Err("render task failed".into()));
+    match result {
+        Ok((None, etag)) => (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(),
+        Ok((Some(body), etag)) => (
+            [
+                (header::CONTENT_TYPE, "image/png".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+                (header::ETAG, etag),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
-    let rgba = render_preview_tile(&st, &dim, z, x, y);
-    let body = match rgba {
-        Some(buf) => match encode_png(&buf) {
-            Ok(png) => png,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-        },
-        None => crate::empty_tile_png().to_vec(),
-    };
-    (
-        [
-            (header::CONTENT_TYPE, "image/png".to_string()),
-            (header::CACHE_CONTROL, "no-cache".to_string()),
-            (header::ETAG, etag),
-        ],
-        body,
-    )
-        .into_response()
 }
 
 fn render_preview_tile(st: &AppState, dim: &str, z: i32, x: i32, y: i32) -> Option<Vec<u8>> {
@@ -409,6 +575,8 @@ mod tests {
         bad_ver[4] = 9;
         assert!(parse_batch(&bad_ver).is_err());
         assert!(parse_batch(&batch(&[(i32::MAX, 0, 0)])).is_err());
+        assert!(parse_batch(&batch(&[(i32::MIN, 0, 0)])).is_err());
+        assert!(parse_batch(&batch(&[(0, i32::MIN, 0)])).is_err());
     }
 
     #[test]
@@ -420,26 +588,138 @@ mod tests {
         assert_eq!(rgb565_to_rgb(0x001F), [0, 0, 255]);
     }
 
+    fn put(canvas: &mut DimCanvas, key: (i32, i32), seen_ms: u64) {
+        canvas.put(key, Box::new([0; 512]), [0; 3], seen_ms);
+    }
+
+    fn keys(ps: &PreviewState, dim: &str) -> Vec<(i32, i32)> {
+        let dims = ps.dims.lock().unwrap();
+        let mut keys: Vec<_> = dims[dim].chunks.keys().copied().collect();
+        keys.sort();
+        keys
+    }
+
     #[test]
-    fn eviction_by_region() {
+    fn a_region_file_marks_the_chunks_it_holds_a_tile_of() {
+        let tile = || xaero_core::Tile {
+            pixels: Vec::new(),
+            interp_version: 1,
+            cave_start: 0,
+            cave_depth: 32,
+        };
+        let chunk = |slots: &[usize]| xaero_core::TileChunk {
+            tiles: (0..16).map(|i| slots.contains(&i).then(tile)).collect(),
+        };
+        let region = xaero_core::Region {
+            chunks: vec![
+                // Chunk (1,2): tile slot tx*4+tz is region chunk (4+tx, 8+tz).
+                ((1 << 4) | 2, chunk(&[0, 7])),
+                ((7 << 4) | 7, chunk(&[15])),
+                // Listed twice: the later record is the one that counts.
+                (0, chunk(&[0, 1])),
+                (0, chunk(&[1])),
+            ],
+        };
+        let mask = chunk_mask(&region);
+        let mut held = Vec::new();
+        for (x, column) in mask.iter().enumerate() {
+            for z in 0..32 {
+                if column & (1 << z) != 0 {
+                    held.push((x, z));
+                }
+            }
+        }
+        assert_eq!(held, vec![(0, 1), (4, 8), (5, 11), (31, 31)]);
+    }
+
+    #[test]
+    fn an_upload_evicts_only_held_chunks_previewed_before_it_was_read() {
         let ps = PreviewState::new();
         {
             let mut dims = ps.dims.lock().unwrap();
             let canvas = dims.entry("minecraft:overworld".into()).or_default();
-            for (cx, cz) in [(0, 0), (31, 31), (32, 0), (-1, 0)] {
-                canvas.chunks.insert(
-                    (cx, cz),
-                    ChunkPix {
-                        pix: Box::new([0; 512]),
-                        avg: [0; 3],
-                    },
-                );
-                canvas.order.push_back((cx, cz));
+            // Region (1,-1) spans chunks 32..=63 by -32..=-1.
+            for key in [(32, -32), (33, -32), (63, -1), (40, -20), (0, 0)] {
+                put(canvas, key, 1_000);
+            }
+            // Previewed again after the upload was read: newer than the file.
+            put(canvas, (63, -1), 2_001);
+        }
+        let mut held: ChunkMask = [0; 32];
+        held[0] |= 1; // (32, -32)
+        held[1] |= 1; // (33, -32)
+        held[31] |= 1 << 31; // (63, -1)
+        assert!(ps.evict_region("minecraft:overworld", 1, -1, &held, 2_000));
+        // (40,-20) is in the region but not in the file; (0,0) is elsewhere.
+        assert_eq!(
+            keys(&ps, "minecraft:overworld"),
+            vec![(0, 0), (40, -20), (63, -1)]
+        );
+        assert!(!ps.evict_region("minecraft:overworld", 1, -1, &held, 2_000));
+        assert!(!ps.evict_region("minecraft:the_end", 1, -1, &held, 2_000));
+    }
+
+    #[test]
+    fn chunks_nobody_sends_again_age_out_and_say_where() {
+        let ps = PreviewState::new();
+        let t0 = 1_700_000_000_000;
+        let gen = {
+            let mut dims = ps.dims.lock().unwrap();
+            let canvas = dims.entry("minecraft:overworld".into()).or_default();
+            put(canvas, (0, 0), t0);
+            put(canvas, (40, 0), t0);
+            put(canvas, (5, 5), t0 + 1);
+            // Re-sent later: its first arrival is a ghost, not a reason to go.
+            put(canvas, (0, 0), t0 + CHUNK_TTL_MS);
+            canvas.gen
+        };
+        assert!(ps.expire(t0 + CHUNK_TTL_MS - 1).is_empty());
+        let gone = ps.expire(t0 + CHUNK_TTL_MS);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, "minecraft:overworld");
+        assert_eq!(gone[0].1, HashSet::from([(1, 0)]));
+        assert_eq!(keys(&ps, "minecraft:overworld"), vec![(0, 0), (5, 5)]);
+        assert!(ps.dims.lock().unwrap()["minecraft:overworld"].gen > gen);
+
+        let gone = ps.expire(t0 + 2 * CHUNK_TTL_MS + 1);
+        assert_eq!(gone[0].1, HashSet::from([(0, 0)]));
+        assert!(keys(&ps, "minecraft:overworld").is_empty());
+        assert!(ps.dims.lock().unwrap()["minecraft:overworld"]
+            .order
+            .is_empty());
+    }
+
+    #[test]
+    fn a_new_dimension_takes_a_free_or_stale_slot_never_a_vanilla_one() {
+        let mut dims: HashMap<String, DimCanvas> = HashMap::new();
+        for (i, dim) in VANILLA_DIMS.iter().enumerate() {
+            let canvas = dims.entry(dim.to_string()).or_default();
+            canvas.last_write_ms = i as u64; // written before every custom one
+            put(canvas, (0, 0), 0);
+        }
+        for i in 0..MAX_DIMS - VANILLA_DIMS.len() {
+            let canvas = dims.entry(format!("junk:d{i}")).or_default();
+            canvas.last_write_ms = 100 + i as u64;
+            if i != 5 {
+                put(canvas, (0, 0), 0);
             }
         }
-        // Region (0,0) covers chunks 0..=31 on both axes.
-        assert!(ps.evict_region("minecraft:overworld", 0, 0));
-        assert_eq!(ps.chunk_count(), 2); // (32,0) and (-1,0) survive
-        assert!(!ps.evict_region("minecraft:the_end", 0, 0));
+        assert_eq!(dims.len(), MAX_DIMS);
+        // An existing dimension needs no slot.
+        assert_eq!(claim_slot(&mut dims, "junk:d0"), Ok(None));
+        assert_eq!(dims.len(), MAX_DIMS);
+        // The empty canvas goes first, quietly.
+        assert_eq!(claim_slot(&mut dims, "junk:new"), Ok(None));
+        assert!(!dims.contains_key("junk:d5"));
+        dims.entry("junk:new".into()).or_default().last_write_ms = 200;
+        put(dims.get_mut("junk:new").unwrap(), (0, 0), 0);
+        // Then the custom canvas written longest ago, which viewers hear of.
+        assert_eq!(
+            claim_slot(&mut dims, "minecraft:the_end_2"),
+            Ok(Some("junk:d0".to_string()))
+        );
+        for dim in VANILLA_DIMS {
+            assert!(dims.contains_key(dim), "{dim}");
+        }
     }
 }

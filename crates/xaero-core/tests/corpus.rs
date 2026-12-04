@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use xaero_core::{decode_region, encode_region, read_region_container};
+use xaero_core::merge::{changed_tiles, merge_regions};
+use xaero_core::{
+    BiomeRef, DecodedRegion, FormatVersion, Palettes, Region, Tile, TileChunk, decode_region,
+    encode_region, read_region_container,
+};
 
 fn is_region_file(path: &Path) -> bool {
     if path.extension().and_then(|e| e.to_str()) != Some("zip") {
@@ -215,4 +219,202 @@ fn truncation_never_panics() {
             cut += 97;
         }
     }
+}
+
+/// The tile merge in its plainest form — every chunk and tile cloned, every
+/// palette reference looked up by its raw bytes. It is the definition
+/// `merge_regions` is held to: whatever shortcuts the real one takes, its
+/// output must equal this one's field for field.
+fn merge_reference(primary: &DecodedRegion, secondary: &DecodedRegion) -> DecodedRegion {
+    use std::collections::HashMap;
+    let mut out = Palettes::default();
+    let mut states: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut biomes: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut chunks = Vec::new();
+    for cx in 0u8..8 {
+        for cz in 0u8..8 {
+            let pc = primary.region.chunk(cx, cz).cloned();
+            let sc = secondary.region.chunk(cx, cz).cloned();
+            if pc.is_none() && sc.is_none() {
+                continue;
+            }
+            let mut tiles: Vec<Option<Tile>> = Vec::with_capacity(16);
+            for t in 0..16 {
+                let from_primary = pc.as_ref().and_then(|c| c.tiles[t].clone());
+                let (tile, src) = match from_primary {
+                    Some(tile) => (Some(tile), &primary.palettes),
+                    None => (
+                        sc.as_ref().and_then(|c| c.tiles[t].clone()),
+                        &secondary.palettes,
+                    ),
+                };
+                tiles.push(tile.map(|mut tile| {
+                    let mut state =
+                        |idx: u32, out: &mut Palettes| match src.states.get(idx as usize) {
+                            None => idx,
+                            Some(raw) => *states.entry(raw.clone()).or_insert_with(|| {
+                                out.push_state(raw.clone(), src.state_names[idx as usize].clone())
+                            }),
+                        };
+                    for px in &mut tile.pixels {
+                        if let Some(s) = px.state {
+                            px.state = Some(state(s, &mut out));
+                        }
+                        for ov in &mut px.overlays {
+                            if let Some(s) = ov.state {
+                                ov.state = Some(state(s, &mut out));
+                            }
+                        }
+                        if let Some(BiomeRef::Palette(b)) = px.biome {
+                            px.biome = Some(BiomeRef::Palette(match src.biomes.get(b as usize) {
+                                None => b,
+                                Some(raw) => *biomes.entry(raw.clone()).or_insert_with(|| {
+                                    out.push_biome(raw.clone(), src.biome_names[b as usize].clone())
+                                }),
+                            }));
+                        }
+                    }
+                    tile
+                }));
+            }
+            if tiles.iter().all(|t| t.is_none()) {
+                continue;
+            }
+            chunks.push(((cx << 4) | cz, TileChunk { tiles }));
+        }
+    }
+    DecodedRegion {
+        version: FormatVersion {
+            major: xaero_core::WRITE_MAJOR,
+            minor: xaero_core::WRITE_MINOR,
+        },
+        region: Region { chunks },
+        palettes: out,
+        truncated: false,
+        trailing: 0,
+    }
+}
+
+/// Every coordinate both halves of the corpus hold (1.21.4 = major 6, 1.21.8 =
+/// major 7), merged in both directions: the result and its encoding must be
+/// exactly what the reference merge produces.
+#[test]
+#[ignore = "requires corpus (XAERO_CORPUS)"]
+fn merge_matches_the_reference_on_every_shared_region() {
+    let root = test_support::corpus_root().expect("XAERO_CORPUS");
+    let a_root = root.join("xaero1.21.4/world-map");
+    let b_root = root.join("xaero1.21.8/world-map");
+    let mut pairs: Vec<(PathBuf, PathBuf)> = walkdir::WalkDir::new(&a_root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .filter(|p| is_region_file(p) && !in_cache_dir(p))
+        .filter_map(|a| {
+            let b = b_root.join(a.strip_prefix(&a_root).unwrap());
+            b.is_file().then_some((a, b))
+        })
+        .collect();
+    pairs.sort();
+    // 20 Overworld + 71 Nether conflicts in the built-in merge fixture.
+    assert!(pairs.len() >= 91, "only {} shared regions", pairs.len());
+
+    let load = |p: &Path| -> DecodedRegion {
+        let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let stream = read_region_container(&bytes).unwrap();
+        decode_region(&stream).unwrap()
+    };
+    let failures: Vec<String> = pairs
+        .par_iter()
+        .filter_map(|(pa, pb)| {
+            let (a, b) = (load(pa), load(pb));
+            for (first, second, order) in [(&a, &b, "a over b"), (&b, &a, "b over a")] {
+                let got = merge_regions(first, second);
+                let want = merge_reference(first, second);
+                if got != want || encode_region(&got) != encode_region(&want) {
+                    return Some(format!("{} ({order})", pa.display()));
+                }
+            }
+            None
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} pairs differ from the reference merge: {:?}",
+        failures.len(),
+        pairs.len(),
+        &failures[..failures.len().min(5)]
+    );
+}
+
+/// A merge renumbers every palette, so it is the real-data test for
+/// `changed_tiles`: against the side that won, exactly the tiles the merge
+/// filled in from the other side are changed, on every shared coordinate.
+#[test]
+#[ignore = "requires corpus (XAERO_CORPUS)"]
+fn changed_tiles_against_a_merge_is_exactly_what_it_filled_in() {
+    let root = test_support::corpus_root().expect("XAERO_CORPUS");
+    let a_root = root.join("xaero1.21.4/world-map");
+    let b_root = root.join("xaero1.21.8/world-map");
+    let mut pairs: Vec<(PathBuf, PathBuf)> = walkdir::WalkDir::new(&a_root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .filter(|p| is_region_file(p) && !in_cache_dir(p))
+        .filter_map(|a| {
+            let b = b_root.join(a.strip_prefix(&a_root).unwrap());
+            b.is_file().then_some((a, b))
+        })
+        .collect();
+    pairs.sort();
+    assert!(pairs.len() >= 91, "only {} shared regions", pairs.len());
+
+    let load = |p: &Path| -> DecodedRegion {
+        let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let stream = read_region_container(&bytes).unwrap();
+        decode_region(&stream).unwrap()
+    };
+    let slots = |dr: &DecodedRegion| -> Vec<(u8, usize)> {
+        let mut out = Vec::new();
+        for cx in 0u8..8 {
+            for cz in 0u8..8 {
+                if let Some(c) = dr.region.chunk(cx, cz) {
+                    out.extend(
+                        (0..16)
+                            .filter(|&t| c.tiles[t].is_some())
+                            .map(|t| ((cx << 4) | cz, t)),
+                    );
+                }
+            }
+        }
+        out
+    };
+    let failures: Vec<String> = pairs
+        .par_iter()
+        .filter_map(|(pa, pb)| {
+            let (a, b) = (load(pa), load(pb));
+            for (first, second, order) in [(&a, &b, "a over b"), (&b, &a, "b over a")] {
+                let merged = merge_regions(first, second);
+                let own = slots(first);
+                let filled: Vec<(u8, usize)> = slots(&merged)
+                    .into_iter()
+                    .filter(|s| !own.contains(s))
+                    .collect();
+                if slots(&changed_tiles(first, &merged)) != filled
+                    || !changed_tiles(&merged, &merged).region.chunks.is_empty()
+                {
+                    return Some(format!("{} ({order})", pa.display()));
+                }
+            }
+            None
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} pairs: {:?}",
+        failures.len(),
+        pairs.len(),
+        &failures[..failures.len().min(5)]
+    );
 }

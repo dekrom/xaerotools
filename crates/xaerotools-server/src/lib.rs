@@ -17,6 +17,7 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
 use include_dir::{include_dir, Dir};
 use serde::Serialize;
@@ -31,6 +32,8 @@ mod ingest;
 mod live;
 mod preview;
 mod pyramid;
+
+pub use ingest::safe_segment;
 
 static WEBUI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../webui/dist");
 static COLORTABLE: &[u8] = include_bytes!("../../../assets/colortable.bin");
@@ -48,12 +51,20 @@ const THUMB: usize = 32;
 /// cannot, and evictions there were what made zoomed-out imagery flap between
 /// renders and coverage rectangles.
 const MIP: usize = 8;
-/// Byte budget of the MIP-tier cache (~1M regions at 256 B + overhead).
-const MIP_CACHE_BYTES: usize = 320 << 20;
+/// What a thumbnail-tier entry costs beyond its pixels: the LRU node holding
+/// the key, the hash slot and the Arc'd Vec. Charged on every put, so the two
+/// tiers' byte budgets bound their real footprint.
+const THUMB_ENTRY_OVERHEAD: usize = 192;
+/// Byte budget of the MIP-tier cache: ~1.3M regions at 256 B of pixels plus
+/// THUMB_ENTRY_OVERHEAD each.
+const MIP_CACHE_BYTES: usize = 560 << 20;
 /// Cold regions a single request will decode inline before it prefers to answer
 /// with coverage rectangles and warm the rest in the background. Keeps the
 /// worst-case tile latency bounded instead of blocking a viewer for a minute.
 const WARM_SYNC_BUDGET: usize = 1024;
+/// Cold regions past which a 32px-tier tile loads its whole bbox from the
+/// pyramid store in one query instead of one lookup per region.
+const PREFETCH_MIN: usize = 64;
 /// Ceiling on how many regions one background warm-up job will render.
 const WARM_JOB_CAP: usize = 8192;
 /// Warm requests remembered at once, newest first. A request made while the
@@ -99,6 +110,10 @@ pub struct ServerConfig {
     /// Refuse cave-layer region uploads (`cave=N`) with 403 — the ingest
     /// trees then only ever hold surface data, whatever clients send.
     pub ingest_no_caves: bool,
+    /// `(FROM, TO)`: region and highlight uploads naming world folder FROM
+    /// are stored under TO. Friends' clients name that folder after how they
+    /// reach the server, so the host folds the spellings into one map.
+    pub ingest_aliases: Vec<(String, String)>,
     /// Require a bearer token from every ingest client, loopback included.
     /// The tokenless loopback exemption keys off the TCP peer address, which a
     /// reverse proxy on the same machine turns into "everyone".
@@ -114,8 +129,9 @@ impl Default for ServerConfig {
             bind: ([127, 0, 0, 1], 45746).into(),
             tile_cache_entries: 4096,
             tile_cache_bytes: 512 << 20,
-            // A thumbnail is THUMB*THUMB*4 = 4 KiB, so 256 MiB holds ~65k
-            // regions — enough to keep a whole browsing session warm.
+            // A thumbnail is THUMB*THUMB*4 = 4 KiB plus THUMB_ENTRY_OVERHEAD,
+            // so 256 MiB holds ~62k regions — enough to keep a whole browsing
+            // session warm.
             thumb_cache_entries: 200_000,
             thumb_cache_bytes: 256 << 20,
             password: None,
@@ -124,6 +140,7 @@ impl Default for ServerConfig {
             config_path: None,
             ingest_dir: None,
             ingest_no_caves: false,
+            ingest_aliases: Vec::new(),
             ingest_require_token: false,
             live_poll: false,
         }
@@ -184,6 +201,9 @@ struct ByteLru<K: std::hash::Hash + Eq, V> {
     inner: lru::LruCache<K, (V, usize)>,
     bytes: usize,
     budget: usize,
+    /// Bumped whenever a key leaves the cache (eviction or clear); replacing a
+    /// key's value does not count.
+    evictions: u64,
 }
 
 impl<K: std::hash::Hash + Eq, V> ByteLru<K, V> {
@@ -192,6 +212,7 @@ impl<K: std::hash::Hash + Eq, V> ByteLru<K, V> {
             inner: lru::LruCache::new(NonZeroUsize::new(entries.max(64)).unwrap()),
             bytes: 0,
             budget: budget.max(8 << 20),
+            evictions: 0,
         }
     }
 
@@ -200,13 +221,20 @@ impl<K: std::hash::Hash + Eq, V> ByteLru<K, V> {
     }
 
     fn put(&mut self, k: K, v: V, size: usize) {
+        let replacing = self.inner.contains(&k);
         if let Some((_, (_, old))) = self.inner.push(k, (v, size)) {
             self.bytes = self.bytes.saturating_sub(old);
+            if !replacing {
+                self.evictions += 1;
+            }
         }
         self.bytes = self.bytes.saturating_add(size);
         while self.bytes > self.budget {
             match self.inner.pop_lru() {
-                Some((_, (_, old))) => self.bytes = self.bytes.saturating_sub(old),
+                Some((_, (_, old))) => {
+                    self.bytes = self.bytes.saturating_sub(old);
+                    self.evictions += 1;
+                }
                 None => break,
             }
         }
@@ -215,6 +243,11 @@ impl<K: std::hash::Hash + Eq, V> ByteLru<K, V> {
     fn clear(&mut self) {
         self.inner.clear();
         self.bytes = 0;
+        self.evictions += 1;
+    }
+
+    fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     fn len(&self) -> usize {
@@ -227,8 +260,9 @@ impl<K: std::hash::Hash + Eq, V> ByteLru<K, V> {
 }
 
 /// Lock order (never hold two across a call that takes a later one):
-/// config -> worlds -> indexes -> dbs -> inflight -> tiles. Slow work (index builds,
-/// renders, rescans) must snapshot the worlds Arc and drop the guard first.
+/// config -> watcher -> worlds -> indexes -> dbs -> inflight -> tiles. Slow
+/// work (index builds, renders, rescans) must snapshot the worlds Arc and drop
+/// the guard first.
 pub struct AppState {
     worlds: RwLock<Arc<Vec<WorldEntry>>>,
     ct: ColorTable,
@@ -255,13 +289,20 @@ pub struct AppState {
     /// for the same expensive tile repeatedly; without this every request
     /// re-renders it in parallel and they all burn cores for one answer.
     inflight: Mutex<HashMap<TileKey, Arc<TileSlot>>>,
+    /// Caps native (z=0) renders running at once. Each holds a decoded region
+    /// and a 1 MiB RGBA buffer on its own blocking-pool thread, so without a
+    /// cap peak memory follows however many distinct cold tiles clients ask
+    /// for at once.
+    native_renders: RenderGate,
     /// Region indexes currently being built, so the first zoomed-out view
     /// (six concurrent tile requests) runs one full-folder scan, not six.
     index_inflight: Mutex<HashMap<MapId, Arc<IndexSlot>>>,
-    /// Store-write count as of the last bbox prefetch, per prefetch key.
-    /// A repeat prefetch with an unchanged count is skipped — during a warm-up
-    /// every re-fetch of a deep tile used to re-materialize the same
-    /// (potentially huge) bbox from pyramid.db.
+    /// The thumbnail tier's eviction count as of the last bbox prefetch, per
+    /// prefetch key. Everything this process stores goes into the RAM tier
+    /// first, so the store can only hold a row the tier lacks after the tier
+    /// dropped something: a repeat prefetch with an unchanged count is skipped.
+    /// During a warm-up every re-fetch of a deep tile used to re-materialize
+    /// the same (potentially huge) bbox from pyramid.db.
     prefetched: Mutex<HashMap<PrefetchKey, u64>>,
     /// Background pyramid warm-up queue: one worker thread, newest request
     /// first, so the zoom level being looked at right now is always the next
@@ -275,9 +316,13 @@ pub struct AppState {
     /// an in-flight render inserting under an old stamp can never collide
     /// with a rebuilt map after /api/refresh or a roots rescan.
     generation: AtomicU64,
-    /// Bumped by roots rescans and /api/refresh. Watcher batches classified
-    /// under an older epoch are dropped — MapId is positional.
+    /// Bumped by roots rescans that move a positional id and by /api/refresh.
+    /// Watcher batches classified under an older epoch are dropped — MapId is
+    /// positional.
     epoch: AtomicU64,
+    /// Bumped by every roots rescan, including one that only appended to the
+    /// world list (which leaves `epoch` alone). Stamps empty overlay tiles.
+    worlds_version: AtomicU64,
     /// Local Atlas tile mirror root (None = not mirrored).
     atlas_dir: Option<PathBuf>,
     /// Datasets found in the mirror (dirs carrying a meta.json).
@@ -285,6 +330,10 @@ pub struct AppState {
     /// Merge tools write to disk, so they exist for the local user only:
     /// false whenever the server is password-protected (`--lan`).
     tools_enabled: bool,
+    /// Keys the stand-in a password-mode viewer gets for a root's absolute
+    /// path (`public_root`). Random per run, so it cannot be reversed by
+    /// guessing likely home directories.
+    path_key: std::hash::RandomState,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     next_job: AtomicU64,
     live: live::LiveState,
@@ -300,6 +349,8 @@ pub struct AppState {
     /// behind a reverse proxy that makes every client a loopback peer, the
     /// address proves nothing — and not under `--ingest-require-token`.
     loopback_exempt: bool,
+    /// The address the server listens on; an unspecified IP is `--lan`.
+    listen: SocketAddr,
     /// Roots from --root flags: session-only, never persisted.
     cli_roots: Vec<PathBuf>,
     config_path: PathBuf,
@@ -317,6 +368,9 @@ struct MapCache {
     /// Regions bucketed into a BUCKET x BUCKET grid so a zoomed-out tile can
     /// find what it covers without scanning the whole index.
     buckets: Arc<RegionBuckets>,
+    /// When the index was cached. A change that landed just before already
+    /// shows in it, so the live diff alone would never announce that change.
+    built: std::time::Instant,
 }
 
 /// One bbox prefetch's identity: layer dir, tile origin, span, thumb tier.
@@ -434,6 +488,8 @@ async fn api_tools_merge(
         servers: Vec::new(),
         aliases: req.aliases,
         auto_alias: req.auto_alias,
+        compat: false,
+        progress: false,
     };
     let (a, b, out) = (
         PathBuf::from(req.a),
@@ -442,6 +498,18 @@ async fn api_tools_merge(
     );
     let id = spawn_job(&st, move || {
         let report = xaero_merge::merge_to_output(&a, &b, &out, &opts)?;
+        // The Tools tab lists per-unit merge_errors but has no place for
+        // these two lists: failing the job is what keeps them on screen and
+        // keeps Apply locked after a dry run that hit them.
+        let unlisted: Vec<&str> = report
+            .copy_errors
+            .iter()
+            .chain(&report.db_errors)
+            .map(String::as_str)
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(unlisted.join("; "));
+        }
         serde_json::to_value(&report).map_err(|e| e.to_string())
     });
     axum::Json(serde_json::json!({ "job": id })).into_response()
@@ -479,27 +547,11 @@ async fn api_tools_dbmerge(
     let sources: Vec<PathBuf> = req.sources.iter().map(PathBuf::from).collect();
     let apply = req.apply;
     let id = spawn_job(&st, move || {
-        // Mirrors the CLI: sources and base are never modified; apply merges
-        // into a fresh copy of base at `out`.
-        let dest = if apply {
-            if out.exists() {
-                return Err(format!("output {} already exists", out.display()));
-            }
-            std::fs::copy(&base, &out).map_err(|e| format!("copy base: {e}"))?;
-            out.clone()
-        } else {
-            base.clone()
-        };
+        // The same call as the CLI's `db-merge -o`: sources and base are
+        // never modified; apply merges into a fresh copy of base at `out`.
         let source_refs: Vec<&Path> = sources.iter().map(|p| p.as_path()).collect();
-        // A Drawing DB has its own schema and merger; the highlight merger's
-        // v2 normalization fails on it and leaves `out` a plain copy of base.
-        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let value = if xaero_db::drawing::is_drawing_db(name) {
-            serde_json::to_value(xaero_db::drawing::merge_into(&dest, &source_refs, apply)?)
-        } else {
-            serde_json::to_value(xaero_db::merge::merge_into(&dest, &source_refs, apply)?)
-        };
-        value.map_err(|e| e.to_string())
+        let report = xaero_db::merge::merge_databases(&base, &source_refs, Some(&out), apply)?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
     });
     axum::Json(serde_json::json!({ "job": id })).into_response()
 }
@@ -614,8 +666,31 @@ pub(crate) fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// `canon` for a path the server will create later: the deepest ancestor that
+/// exists is resolved and the rest re-joined, so a first run with a relative
+/// or symlinked path already stores what later runs will, without writing
+/// anything before the overlap checks have passed.
+fn canon_planned(p: &Path) -> PathBuf {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut tail = Vec::new();
+    let mut at = abs.as_path();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(at) {
+            resolved.extend(tail.iter().rev());
+            return resolved;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                at = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
 pub async fn run(config: ServerConfig) -> Result<(), String> {
-    let config_path = canon(
+    let config_path = canon_planned(
         &config
             .config_path
             .clone()
@@ -643,7 +718,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     }
     // Region uploads are the one place the server writes region data; that
     // dir must stay disjoint from the user's own (read-only) roots.
-    let ingest_dir = canon(&config.ingest_dir.clone().unwrap_or_else(|| {
+    let ingest_dir = canon_planned(&config.ingest_dir.clone().unwrap_or_else(|| {
         config_path
             .parent()
             .map(|d| d.join("ingest"))
@@ -743,6 +818,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         stale_stamps: Mutex::new(HashMap::new()),
         unreadable: Mutex::new(VecDeque::new()),
         inflight: Mutex::new(HashMap::new()),
+        native_renders: RenderGate::new(
+            std::thread::available_parallelism().map_or(8, |n| n.get() * 2),
+        ),
         index_inflight: Mutex::new(HashMap::new()),
         prefetched: Mutex::new(HashMap::new()),
         warm: WarmQueue {
@@ -756,19 +834,22 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         // restarted at 1 would hand a stale tile from the last session a 304.
         generation: AtomicU64::new(now_ms() << 16),
         epoch: AtomicU64::new(1),
+        worlds_version: AtomicU64::new(1),
         atlas_dir,
         atlas_sets,
         tools_enabled: config.password.is_none(),
+        path_key: std::hash::RandomState::new(),
         jobs: Mutex::new(HashMap::new()),
         next_job: AtomicU64::new(1),
         live: live::LiveState::new(fs_tx),
-        ingest: ingest::IngestState::new(),
+        ingest: ingest::IngestState::new(config.ingest_aliases.iter().cloned().collect()),
         preview: preview::PreviewState::new(),
         ingest_dir,
         ingest_no_caves: config.ingest_no_caves,
         loopback_exempt: config.bind.ip().is_loopback()
             && config.password.is_none()
             && !config.ingest_require_token,
+        listen: config.bind,
         cli_roots,
         config: Mutex::new(ConfigCache {
             file: file_config,
@@ -796,7 +877,11 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     }
 
     tokio::spawn(live::debounce_loop(state.clone(), fs_rx));
+    tokio::spawn(preview::expire_loop(state.clone()));
     start_watching(&state, config.live_poll);
+    tokio::spawn(live::structure_loop(state.clone()));
+    let sweep_dir = state.ingest_dir.clone();
+    tokio::task::spawn_blocking(move || ingest::sweep_stale_temps(&sweep_dir));
 
     let mut app = Router::new()
         .route("/", get(ui_index))
@@ -847,6 +932,12 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
                 preview::PREVIEW_BODY_MAX,
             )),
         )
+        // Without this a POST falls through to the GET-only asset route and
+        // answers 405; a client takes 404 as "this server has no such route".
+        .route(
+            "/ingest/{*rest}",
+            axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+        )
         .route("/preview/{dim}/{z}/{x}/{y}", get(preview::preview_tile))
         .route("/tiles/{w}/{d}/{m}/{layer}/{z}/{x}/{y}", get(tile))
         .route("/hl/{w}/{db}/{d}/{z}/{x}/{y}", get(highlight_tile))
@@ -874,17 +965,174 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
             .with_state(auth);
     }
 
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
-        .map_err(|e| format!("bind {}: {e}", config.bind))?;
+    let listener = CappedListener {
+        inner: bind_listener(config.bind).map_err(|e| format!("bind {}: {e}", config.bind))?,
+        slots: PeerSlots::default(),
+    };
     // ConnectInfo carries the peer address into the ingest handlers, where
-    // loopback connections are exempt from the bearer-token requirement.
+    // loopback connections are exempt from the bearer-token requirement, and
+    // into the login throttle. The no-op tap_io is what makes it available:
+    // axum provides ConnectInfo<SocketAddr> for TcpListener and TapIo only.
     axum::serve(
-        listener,
+        listener.tap_io(|_| {}),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The listening socket as TcpListener::bind makes it, plus keepalive:
+/// accepted sockets inherit it, so a peer that vanished without closing
+/// (laptop asleep, VPN dropped) is eventually reaped instead of holding a
+/// descriptor forever.
+fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    // Not on Windows, where the flag lets another socket take a port in use.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.set_keepalive(true)?;
+    socket.bind(addr)?;
+    socket.listen(128)
+}
+
+/// Connections one non-loopback address may hold open at once. A browser
+/// keeps about six per server and the addon a few; the cap only stops one
+/// peer from taking every file descriptor the process may open.
+const PEER_CONN_CAP: u32 = 64;
+
+/// Open connections per peer address.
+#[derive(Clone, Default)]
+struct PeerSlots(Arc<Mutex<HashMap<std::net::IpAddr, u32>>>);
+
+impl PeerSlots {
+    /// A slot for one more connection from `ip`, or None at the cap.
+    fn take(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let mut open = self.0.lock().unwrap();
+        let n = open.entry(ip).or_insert(0);
+        if *n >= PEER_CONN_CAP {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot {
+            slots: self.clone(),
+            ip,
+        })
+    }
+}
+
+/// Held by a connection for its lifetime; gives the slot back on drop.
+struct PeerSlot {
+    slots: PeerSlots,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut open = self.slots.0.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// The TCP listener with PEER_CONN_CAP applied. Loopback is exempt: behind a
+/// reverse proxy on the same machine every client is 127.0.0.1, and the
+/// per-peer cap would become a global one.
+struct CappedListener {
+    inner: tokio::net::TcpListener,
+    slots: PeerSlots,
+}
+
+impl axum::serve::Listener for CappedListener {
+    type Io = CappedIo;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (CappedIo, SocketAddr) {
+        loop {
+            // The TcpListener impl already retries and backs off on errors.
+            let (stream, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+            let ip = addr.ip().to_canonical();
+            let slot = if ip.is_loopback() {
+                None
+            } else {
+                match self.slots.take(ip) {
+                    Some(slot) => Some(slot),
+                    // Over the cap: dropping the stream closes it.
+                    None => continue,
+                }
+            };
+            return (
+                CappedIo {
+                    stream,
+                    _slot: slot,
+                },
+                addr,
+            );
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+/// An accepted connection, holding its peer's slot until it closes.
+struct CappedIo {
+    stream: tokio::net::TcpStream,
+    _slot: Option<PeerSlot>,
+}
+
+impl tokio::io::AsyncRead for CappedIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CappedIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
 }
 
 /// Arms inotify watches over the known map directories with the poll loop as
@@ -921,11 +1169,25 @@ async fn require_local_host(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .or_else(|| req.uri().authority().map(|a| a.to_string()));
-    if host.as_deref().map(host_is_local).unwrap_or(false) {
-        next.run(req).await
-    } else {
+    if !host.as_deref().map(host_is_local).unwrap_or(false) {
         (StatusCode::FORBIDDEN, "host not allowed").into_response()
+    } else if cross_site_write(&req) {
+        (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response()
+    } else {
+        next.run(req).await
     }
+}
+
+/// A state-changing request sent by another site's page. Routes with a JSON
+/// body are already covered by the CORS preflight the server never answers;
+/// a bodyless POST (refresh, vault sync) needs none, so its Origin is checked
+/// here. Ingest makes its own checks.
+fn cross_site_write(req: &Request) -> bool {
+    !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && !req.uri().path().starts_with("/ingest")
+        && !live::origin_ok(req.headers())
 }
 
 fn host_is_local(host: &str) -> bool {
@@ -939,11 +1201,8 @@ fn host_is_local(host: &str) -> bool {
 
 // ------------------------------------------------------------- root config --
 
-/// Rebuilds the world list from CLI + persisted roots, drops every cache and
-/// tells the watcher and clients to resync. Epoch first: in-flight watcher
-/// batches must see the change and drop themselves.
-pub(crate) async fn rescan_roots(st: &Arc<AppState>) {
-    st.epoch.fetch_add(1, Ordering::SeqCst);
+/// The roots a rescan discovers: CLI, then persisted, then ingest-managed.
+pub(crate) fn served_roots(st: &AppState) -> Vec<PathBuf> {
     let mut roots = st.cli_roots.clone();
     {
         let cache = st.config.lock().unwrap();
@@ -960,25 +1219,98 @@ pub(crate) async fn rescan_roots(st: &Arc<AppState>) {
             roots.push(c);
         }
     }
+    roots
+}
+
+/// Rebuilds the world list from CLI + persisted + ingest roots and installs
+/// it (see `apply_worlds`).
+pub(crate) async fn rescan_roots(st: &Arc<AppState>) {
+    let roots = served_roots(st);
     let worlds = tokio::task::spawn_blocking(move || discover_worlds(&roots))
         .await
         .unwrap_or_default();
-    *st.worlds.write().unwrap() = Arc::new(worlds);
-    st.indexes.write().unwrap().clear();
-    st.dbs.lock().unwrap().clear();
-    st.tiles.lock().unwrap().clear();
-    // MapId is positional: stale-imagery stamps from the old world list must
-    // not resolve against the new one. The thumbnail tiers are positional too
-    // — an mtime collision across reordered worlds (copied archives preserve
-    // mtimes) would paint the wrong world's imagery — and re-warming from the
-    // pyramid store is cheap, so they go as well.
-    st.stale_stamps.lock().unwrap().clear();
-    st.thumbs.lock().unwrap().clear();
-    st.mips.lock().unwrap().clear();
-    st.prefetched.lock().unwrap().clear();
-    st.generation.fetch_add(1, Ordering::Relaxed);
-    if st.watcher.lock().unwrap().is_some() {
-        start_watching(st, false);
+    apply_worlds(st, worlds);
+}
+
+/// Whether every positional id of `old` names the same folder in `new`: the
+/// same worlds at the same indices, each with its dimensions (behaving as the
+/// same dimension type) and their multiworlds in the same order, still holding
+/// every cave layer and database it had. New worlds, dimensions and
+/// multiworlds may only follow the existing ones; cave layers and databases
+/// are carried by value and name, so those may be added anywhere. Both
+/// directions together mean the two lists have the same shape.
+pub(crate) fn keeps_positions(old: &[WorldEntry], new: &[WorldEntry]) -> bool {
+    new.len() >= old.len()
+        && old.iter().zip(new).all(|(o, n)| {
+            o.root == n.root
+                && o.world.id == n.world.id
+                && o.world.world_map_path == n.world.world_map_path
+                && o.world
+                    .databases
+                    .iter()
+                    .all(|db| n.world.databases.contains(db))
+                && n.world.dims.len() >= o.world.dims.len()
+                && o.world.dims.iter().zip(&n.world.dims).all(|(od, nd)| {
+                    od.folder == nd.folder
+                        && od.dimension_type() == nd.dimension_type()
+                        && nd.multiworlds.len() >= od.multiworlds.len()
+                        && od.multiworlds.iter().zip(&nd.multiworlds).all(|(om, nm)| {
+                            om.id == nm.id
+                                && om.cave_layers.iter().all(|c| nm.cave_layers.contains(c))
+                        })
+                })
+        })
+}
+
+/// Installs a freshly discovered world list and tells clients to resync.
+///
+/// When the new list only adds to the installed one (`keeps_positions`),
+/// every MapId still names the folder it named, so region indexes, tile and
+/// thumbnail caches, stale-imagery stamps and watcher batches in flight all
+/// stay valid: the list is swapped and the new folders are watched, nothing
+/// more. On a 1M-region archive served next to the ingest tree, that is what
+/// keeps a friend's first upload into a new layer from costing every viewer a
+/// full re-stat of the archive.
+///
+/// Otherwise ids moved and every positional cache goes. The epoch is bumped on
+/// both sides of the swap while the list is write-locked, so a batch that read
+/// it before or during the swap cannot pair it with the old list and survive.
+pub(crate) fn apply_worlds(st: &Arc<AppState>, worlds: Vec<WorldEntry>) {
+    let new = Arc::new(worlds);
+    let appended_to = {
+        let mut installed = st.worlds.write().unwrap();
+        let keeps = keeps_positions(&installed, &new);
+        if !keeps {
+            st.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        let old = std::mem::replace(&mut *installed, new.clone());
+        if !keeps {
+            st.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        st.worlds_version.fetch_add(1, Ordering::SeqCst);
+        keeps.then_some(old)
+    };
+    match appended_to {
+        Some(old) => live::watch_added(st, &old, &new),
+        None => {
+            st.indexes.write().unwrap().clear();
+            st.dbs.lock().unwrap().clear();
+            st.tiles.lock().unwrap().clear();
+            // MapId is positional: stale-imagery stamps from the old world list
+            // must not resolve against the new one. The thumbnail tiers are
+            // positional too — an mtime collision across reordered worlds
+            // (copied archives preserve mtimes) would paint the wrong world's
+            // imagery — and re-warming from the pyramid store is cheap, so they
+            // go as well.
+            st.stale_stamps.lock().unwrap().clear();
+            st.thumbs.lock().unwrap().clear();
+            st.mips.lock().unwrap().clear();
+            st.prefetched.lock().unwrap().clear();
+            st.generation.fetch_add(1, Ordering::Relaxed);
+            if st.watcher.lock().unwrap().is_some() {
+                start_watching(st, false);
+            }
+        }
     }
     live::emit_state_changed(st);
 }
@@ -1017,6 +1349,13 @@ fn roots_json(st: &AppState) -> Vec<RootJson> {
 }
 
 async fn api_roots_get(State(st): State<Arc<AppState>>) -> Response {
+    if !st.tools_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            "root management is local-only (disabled under --lan)",
+        )
+            .into_response();
+    }
     axum::Json(roots_json(&st)).into_response()
 }
 
@@ -1073,15 +1412,20 @@ async fn api_roots_add(
                 fresh.roots.push(p.clone());
                 config::save(&st.config_path, &fresh)?;
             }
-            Ok::<_, String>(fresh)
+            // Stamped under the lock: a CLI save right after it releases must
+            // still look newer than this cache, or it would never be loaded.
+            Ok::<_, String>((fresh, config::file_stamp(&st.config_path)))
         });
-        let fresh = match saved {
-            Ok(f) => f,
+        let (fresh, stamp) = match saved {
+            Ok(v) => v,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
-        cache.stamp = config::file_stamp(&st.config_path);
+        cache.stamp = stamp;
         cache.file = fresh;
     }
+    // Behind the gate the folder check holds: a check that listed the roots
+    // before this change must not install its list after this rescan.
+    let _gate = st.ingest.rescan_gate.lock().await;
     rescan_roots(&st).await;
     axum::Json(roots_json(&st)).into_response()
 }
@@ -1124,21 +1468,22 @@ async fn api_roots_remove(
             if removed {
                 config::save(&st.config_path, &fresh)?;
             }
-            Ok::<_, String>((fresh, removed))
+            Ok::<_, String>((fresh, removed, config::file_stamp(&st.config_path)))
         });
-        let fresh = match saved {
-            Ok((f, r)) => {
+        let (fresh, stamp) = match saved {
+            Ok((f, r, s)) => {
                 removed = r;
-                f
+                (f, s)
             }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
-        cache.stamp = config::file_stamp(&st.config_path);
+        cache.stamp = stamp;
         cache.file = fresh;
     }
     if !removed {
         return (StatusCode::NOT_FOUND, "no such root").into_response();
     }
+    let _gate = st.ingest.rescan_gate.lock().await;
     rescan_roots(&st).await;
     axum::Json(roots_json(&st)).into_response()
 }
@@ -1228,16 +1573,16 @@ async fn api_tokens_generate(
             let mut fresh = config::load(&st.config_path).unwrap_or(fallback);
             let token = fresh.set_token(&player, now_ms());
             config::save(&st.config_path, &fresh)?;
-            Ok::<_, String>((fresh, token))
+            Ok::<_, String>((fresh, token, config::file_stamp(&st.config_path)))
         });
-        let fresh = match saved {
-            Ok((f, t)) => {
+        let (fresh, stamp) = match saved {
+            Ok((f, t, s)) => {
                 token = t;
-                f
+                (f, s)
             }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
-        cache.stamp = config::file_stamp(&st.config_path);
+        cache.stamp = stamp;
         cache.file = fresh;
     }
     let tokens = tokens_json(&st.config.lock().unwrap().file);
@@ -1267,16 +1612,16 @@ async fn api_tokens_revoke(
             if removed {
                 config::save(&st.config_path, &fresh)?;
             }
-            Ok::<_, String>((fresh, removed))
+            Ok::<_, String>((fresh, removed, config::file_stamp(&st.config_path)))
         });
-        let fresh = match saved {
-            Ok((f, r)) => {
+        let (fresh, stamp) = match saved {
+            Ok((f, r, s)) => {
                 removed = r;
-                f
+                (f, s)
             }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
-        cache.stamp = config::file_stamp(&st.config_path);
+        cache.stamp = stamp;
         cache.file = fresh;
     }
     if !removed {
@@ -1295,10 +1640,19 @@ struct PlayerRequest {
 /// Removes a live player marker for every viewer — roster cleanup for test or
 /// duplicated accounts. Purely in-memory: tokens, backups and uploads are
 /// untouched, and the marker returns the moment that account reports again.
+/// Local-only like token management: a viewer must not be able to hide a
+/// friend's marker from everyone else.
 async fn api_players_remove(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<PlayerRequest>,
 ) -> Response {
+    if !st.tools_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            "marker removal is local-only (disabled under --lan)",
+        )
+            .into_response();
+    }
     if st.live.remove_player(req.player.trim()) {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -1349,22 +1703,55 @@ async fn api_fs_list(State(st): State<Arc<AppState>>, Query(q): Query<FsListQuer
 }
 
 mod auth {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::collections::HashMap;
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use axum::extract::{Request, State};
-    use axum::http::{header, StatusCode};
+    use axum::extract::{ConnectInfo, Request, State};
+    use axum::http::{header, HeaderMap, StatusCode};
     use axum::middleware::Next;
     use axum::response::{Html, IntoResponse, Redirect, Response};
     use axum::Form;
+    use tokio::sync::Semaphore;
+
+    /// Browsers cap a cookie at 400 days. The session itself lasts until the
+    /// server restarts, so the cookie must not be what ends it.
+    const SESSION_MAX_AGE: u32 = 34_560_000;
+    /// Backoff steps: 300 ms per failed attempt, capped at 21 (6.3 s).
+    const MAX_FAILURES: u32 = 21;
+    /// How long an address's failure count outlives its last attempt. It is
+    /// never dropped when a backoff ends: that would reset the count, and
+    /// every guess would cost only the first step.
+    const PEER_IDLE: Duration = Duration::from_secs(15 * 60);
+    /// Addresses tracked at once. Past it, new addresses share one throttle,
+    /// so a flood of addresses cannot grow the table without bound.
+    const PEER_CAP: usize = 4096;
 
     pub struct Auth {
         password: String,
         token: String,
-        failures: AtomicU32,
-        /// One password check at a time: the backoff sleep only limits guessing
-        /// throughput if attempts cannot simply run in parallel.
-        gate: tokio::sync::Semaphore,
+        /// Login throttle per client address; `None` is the shared slot for
+        /// addresses past PEER_CAP.
+        peers: Mutex<HashMap<Option<IpAddr>, Peer>>,
+    }
+
+    /// One password check at a time per address, each failure lengthening the
+    /// wait: an address guessing only slows itself down, never everyone else.
+    struct Peer {
+        gate: Arc<Semaphore>,
+        failures: u32,
+        last: Instant,
+    }
+
+    impl Peer {
+        fn new(now: Instant) -> Peer {
+            Peer {
+                gate: Arc::new(Semaphore::new(1)),
+                failures: 0,
+                last: now,
+            }
+        }
     }
 
     /// Equality that takes the same time for any two inputs up to 256 bytes,
@@ -1388,13 +1775,48 @@ mod auth {
             Auth {
                 password,
                 token,
-                failures: AtomicU32::new(0),
-                gate: tokio::sync::Semaphore::new(1),
+                peers: Mutex::new(HashMap::new()),
             }
         }
 
         fn check_password(&self, attempt: &str) -> bool {
             fixed_eq(attempt.as_bytes(), self.password.as_bytes())
+        }
+
+        /// The throttle slot and gate for an attempt from `ip`. Entries go only
+        /// when idle for PEER_IDLE and nobody is queued on their gate.
+        fn enter(&self, ip: IpAddr) -> (Option<IpAddr>, Arc<Semaphore>) {
+            let now = Instant::now();
+            let mut peers = self.peers.lock().unwrap();
+            peers.retain(|_, p| {
+                Arc::strong_count(&p.gate) > 1 || now.duration_since(p.last) < PEER_IDLE
+            });
+            let key = if peers.len() < PEER_CAP || peers.contains_key(&Some(ip)) {
+                Some(ip)
+            } else {
+                None
+            };
+            let peer = peers.entry(key).or_insert_with(|| Peer::new(now));
+            peer.last = now;
+            (key, peer.gate.clone())
+        }
+
+        /// Counts a wrong password and returns how long its gate stays shut.
+        fn fail(&self, key: Option<IpAddr>) -> Duration {
+            let now = Instant::now();
+            let mut peers = self.peers.lock().unwrap();
+            let peer = peers.entry(key).or_insert_with(|| Peer::new(now));
+            peer.failures = (peer.failures + 1).min(MAX_FAILURES);
+            peer.last = now;
+            Duration::from_millis(300 * peer.failures as u64)
+        }
+
+        /// Kept rather than removed: a fresh entry would bring a second gate
+        /// while attempts are still queued on this one.
+        fn succeed(&self, key: Option<IpAddr>) {
+            if let Some(peer) = self.peers.lock().unwrap().get_mut(&key) {
+                peer.failures = 0;
+            }
         }
     }
 
@@ -1434,6 +1856,9 @@ mod auth {
             }
             return StatusCode::NOT_FOUND.into_response();
         }
+        if crate::cross_site_write(&req) {
+            return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+        }
         if has_session(&auth, &req) {
             return next.run(req).await;
         }
@@ -1446,9 +1871,17 @@ mod auth {
         {
             return StatusCode::UNAUTHORIZED.into_response();
         }
-        Redirect::to("/login").into_response()
+        Redirect::to(&login_path(req.uri().path())).into_response()
     }
 
+    /// The login page relative to `path`, so a server a reverse proxy mounts
+    /// below a path sends the browser to its own login, not the site's root.
+    fn login_path(path: &str) -> String {
+        "../".repeat(path.matches('/').count().saturating_sub(1)) + "login"
+    }
+
+    // The script carries the link's #view through the POST: the redirect
+    // after it then lands on the view the link named, not the default one.
     pub async fn login_page() -> Html<&'static str> {
         Html(
             r#"<!doctype html><meta charset="utf-8"><title>XaeroTools login</title>
@@ -1456,9 +1889,10 @@ mod auth {
 form{background:#242833;padding:2em;border-radius:10px;display:flex;gap:10px;flex-direction:column;min-width:260px}
 input,button{padding:9px;border-radius:6px;border:1px solid #2c313d;background:#14161a;color:#d7dae0;font:inherit}
 button{background:#4f8ef7;color:#fff;border:none;cursor:pointer}</style>
-<form method="post" action="/login"><b>XaeroTools</b>
+<form method="post" action="login"><b>XaeroTools</b>
 <input type="password" name="password" placeholder="password" autofocus>
-<button>Open map</button></form>"#,
+<button>Open map</button></form>
+<script>document.forms[0].action+=location.hash</script>"#,
         )
     }
 
@@ -1469,43 +1903,150 @@ button{background:#4f8ef7;color:#fff;border:none;cursor:pointer}</style>
 
     pub async fn login_submit(
         State(auth): State<Arc<Auth>>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        headers: HeaderMap,
         Form(form): Form<LoginForm>,
     ) -> Response {
-        // Serialized: a thousand parallel guesses would otherwise each be
-        // answered after one backoff, not one after another.
-        let _permit = auth.gate.acquire().await;
+        let (key, gate) = auth.enter(peer.ip().to_canonical());
+        // Wait behind this address's earlier attempts, then check: parallel
+        // guesses are answered one backoff after another.
+        let permit = gate.acquire_owned().await;
         if !auth.check_password(&form.password) {
-            // Linear backoff against guessing.
-            let n = auth.failures.fetch_add(1, Ordering::Relaxed).min(20);
-            tokio::time::sleep(std::time::Duration::from_millis(300 * (n as u64 + 1))).await;
+            let delay = auth.fail(key);
+            // Detached: a client that hangs up drops this handler, and must
+            // not free the gate before its backoff is over.
+            let _ = tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                drop(permit);
+            })
+            .await;
             return (
                 StatusCode::UNAUTHORIZED,
-                Html("wrong password — <a href='/login' style='color:#4f8ef7'>retry</a>"),
+                Html(
+                    "wrong password — <a href='login' onclick='this.href+=location.hash' \
+                     style='color:#4f8ef7'>retry</a>",
+                ),
             )
                 .into_response();
         }
-        auth.failures.store(0, Ordering::Relaxed);
+        auth.succeed(key);
+        // Behind a TLS proxy the cookie must never go out over plain http.
+        // The header can only add a restriction, so it is taken as sent.
+        let secure = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
         (
             [(
                 header::SET_COOKIE,
                 format!(
-                    "xt_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800",
-                    auth.token
+                    "xt_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_MAX_AGE}{}",
+                    auth.token,
+                    if secure { "; Secure" } else { "" }
                 ),
             )],
-            Redirect::to("/"),
+            Redirect::to("."),
         )
             .into_response()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn attempt(
+            auth: &Arc<Auth>,
+            ip: [u8; 4],
+            password: &str,
+            headers: HeaderMap,
+        ) -> impl std::future::Future<Output = Response> + Send + 'static {
+            login_submit(
+                State(auth.clone()),
+                ConnectInfo(SocketAddr::from((ip, 50000))),
+                headers,
+                Form(LoginForm {
+                    password: password.into(),
+                }),
+            )
+        }
+
+        async fn timed(fut: impl std::future::Future<Output = Response>) -> (StatusCode, Duration) {
+            let start = Instant::now();
+            let resp = fut.await;
+            (resp.status(), start.elapsed())
+        }
+
+        const A: [u8; 4] = [192, 168, 1, 7];
+        const B: [u8; 4] = [192, 168, 1, 8];
+
+        #[tokio::test]
+        async fn one_address_guessing_does_not_hold_up_another() {
+            let auth = Arc::new(Auth::new("secret".into()));
+            let guess = tokio::spawn(attempt(&auth, A, "wrong", HeaderMap::new()));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (status, took) = timed(attempt(&auth, B, "secret", HeaderMap::new())).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert!(took < Duration::from_millis(150), "{took:?}");
+            assert_eq!(guess.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn hanging_up_does_not_end_the_backoff() {
+            let auth = Arc::new(Auth::new("secret".into()));
+            let start = Instant::now();
+            let guess = tokio::spawn(attempt(&auth, A, "wrong", HeaderMap::new()));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // What hyper does with the handler when the client disconnects.
+            guess.abort();
+            let (status, _) = timed(attempt(&auth, A, "secret", HeaderMap::new())).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert!(start.elapsed() >= Duration::from_millis(290));
+        }
+
+        #[tokio::test]
+        async fn each_failure_waits_longer_than_the_last() {
+            let auth = Arc::new(Auth::new("secret".into()));
+            let (status, first) = timed(attempt(&auth, A, "wrong", HeaderMap::new())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(first >= Duration::from_millis(290), "{first:?}");
+            // The count must survive the end of the first backoff.
+            let (_, second) = timed(attempt(&auth, A, "wrong", HeaderMap::new())).await;
+            assert!(second >= Duration::from_millis(590), "{second:?}");
+        }
+
+        #[tokio::test]
+        async fn the_session_cookie_outlives_a_week_and_is_secure_behind_tls() {
+            let auth = Arc::new(Auth::new("secret".into()));
+            let resp = attempt(&auth, A, "secret", HeaderMap::new()).await;
+            assert_eq!(resp.headers()[header::LOCATION], ".");
+            let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert!(cookie.contains("Max-Age=34560000"), "{cookie}");
+            assert!(!cookie.contains("Secure"), "{cookie}");
+            let mut proxied = HeaderMap::new();
+            proxied.insert("x-forwarded-proto", "https".parse().unwrap());
+            let resp = attempt(&auth, A, "secret", proxied).await;
+            let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert!(cookie.ends_with("; Secure"), "{cookie}");
+        }
+
+        #[test]
+        fn the_login_redirect_stays_below_a_proxy_mount() {
+            assert_eq!(login_path("/"), "login");
+            assert_eq!(login_path("/assets"), "login");
+            assert_eq!(login_path("/assets/index.js"), "../login");
+            assert_eq!(login_path("/a/b/"), "../../login");
+        }
     }
 }
 
 // ---------------------------------------------------------------------- UI --
 
-async fn ui_index() -> Response {
-    serve_ui("index.html")
+async fn ui_index(headers: header::HeaderMap) -> Response {
+    serve_ui("index.html", &headers)
 }
 
-async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
+async fn ui_asset(headers: header::HeaderMap, AxPath(path): AxPath<String>) -> Response {
     if path.starts_with("api/")
         || path.starts_with("tiles/")
         || path.starts_with("ingest/")
@@ -1513,10 +2054,10 @@ async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    serve_ui(&path)
+    serve_ui(&path, &headers)
 }
 
-fn serve_ui(path: &str) -> Response {
+fn serve_ui(path: &str, headers: &header::HeaderMap) -> Response {
     // Live-dev override: serve from a directory instead of the embedded
     // build. Reads from disk, so it gets the same segment filter as
     // atlas_asset — no traversal, no absolute components.
@@ -1532,8 +2073,46 @@ fn serve_ui(path: &str) -> Response {
         }
     }
     match WEBUI.get_file(path) {
-        Some(f) => ([(header::CONTENT_TYPE, guess_mime(path))], f.contents()).into_response(),
-        None if path != "index.html" => serve_ui("index.html"), // SPA fallback
+        Some(f) => {
+            // Vite content-hashes every file name under assets/, so such a
+            // name never changes meaning. index.html names the current ones,
+            // so the browser revalidates it on every load.
+            let cache = if path.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            let etag = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                f.contents().hash(&mut h);
+                format!("\"ui.{:x}\"", h.finish())
+            };
+            let inm: Option<String> = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            if inm_matches(&inm, &etag) {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::CACHE_CONTROL, cache.to_string()),
+                        (header::ETAG, etag),
+                    ],
+                )
+                    .into_response();
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, guess_mime(path).to_string()),
+                    (header::CACHE_CONTROL, cache.to_string()),
+                    (header::ETAG, etag),
+                ],
+                f.contents(),
+            )
+                .into_response()
+        }
+        None if path != "index.html" => serve_ui("index.html", headers), // SPA fallback
         None => (StatusCode::NOT_FOUND, "webui not built").into_response(),
     }
 }
@@ -1566,9 +2145,18 @@ struct StateJson {
     /// Root of the local Atlas mirror behind `/atlas/`, if one is configured.
     #[serde(rename = "atlasDir")]
     atlas_dir: Option<String>,
-    /// Where region uploads land (per-player backups + merged tree).
+    /// Where region uploads land (per-player backups + merged tree). Null for
+    /// a password-mode viewer, like every other host path.
     #[serde(rename = "ingestDir")]
-    ingest_dir: String,
+    ingest_dir: Option<String>,
+    /// True when the server listens on every interface (`--lan`), so other
+    /// machines can reach it; false means this computer only.
+    lan: bool,
+    /// `http://<this machine's network address>:<port>` under `--lan`, for
+    /// the host's own browser on loopback, whose page address is no use to a
+    /// friend. Null for everyone else, and when no address is found.
+    #[serde(rename = "lanUrl")]
+    lan_url: Option<String>,
     /// The overlay palette, in match order (first `pattern` a DB file name
     /// contains wins). The viewer needs it for each overlay's label, its
     /// description and its default colour; it used to keep its own copy,
@@ -1823,7 +2411,15 @@ fn dim_type_string(d: &Dimension) -> String {
     }
 }
 
-async fn api_state(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+async fn api_state(
+    State(st): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+) -> impl IntoResponse {
+    let lan = st.listen.ip().is_unspecified();
+    let lan_url = (lan && peer.ip().to_canonical().is_loopback())
+        .then(lan_ip)
+        .flatten()
+        .map(|ip| format!("http://{}", SocketAddr::new(ip, st.listen.port())));
     let caches = {
         let (tile_entries, tile_bytes) = {
             let t = st.tiles.lock().unwrap();
@@ -1859,11 +2455,12 @@ async fn api_state(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             };
             WorldJson {
                 id: we.world.id.clone(),
-                root: we.root.display().to_string(),
+                root: public_root(&st, &we.root),
                 map_path: we
                     .world
                     .world_map_path
                     .as_ref()
+                    .filter(|_| st.tools_enabled)
                     .map(|p| p.display().to_string()),
                 origin,
                 player,
@@ -1902,10 +2499,66 @@ async fn api_state(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         atlas: st.atlas_sets.clone(),
         tools_enabled: st.tools_enabled,
         caches,
-        atlas_dir: st.atlas_dir.as_ref().map(|p| p.display().to_string()),
-        ingest_dir: st.ingest_dir.display().to_string(),
+        atlas_dir: st
+            .atlas_dir
+            .as_ref()
+            .filter(|_| st.tools_enabled)
+            .map(|p| p.display().to_string()),
+        ingest_dir: st
+            .tools_enabled
+            .then(|| st.ingest_dir.display().to_string()),
+        lan,
+        lan_url,
         hl_palette: hl_palette_json(),
     })
+}
+
+/// The address this machine reaches the rest of the network from. Connecting
+/// a UDP socket sends nothing: the OS only picks a route and a source address
+/// for it, so this is no network call. 192.0.2.1 is a documentation address
+/// no host has, reached through the default route.
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// A root as the viewer may see it. The local user gets the path; a
+/// password-mode viewer gets a key that is stable for this run and still ends
+/// in the folder's name, because the viewer labels same-named worlds by it and
+/// tells world entries apart by it across rescans. A bare folder name would
+/// not do: two instances' `.minecraft` folders would collide.
+fn public_root(st: &AppState, root: &Path) -> String {
+    use std::hash::BuildHasher;
+    if st.tools_enabled {
+        return root.display().to_string();
+    }
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{:016x}/{name}", st.path_key.hash_one(root))
+}
+
+/// A file in one of `worlds` as the viewer may see it: the path for the
+/// local user, otherwise relative to its root behind `public_root`. A bare
+/// file name would locate nothing (`0_0.zip` exists in every dimension).
+fn public_path(st: &AppState, worlds: &[WorldEntry], path: &Path) -> String {
+    if st.tools_enabled {
+        return path.display().to_string();
+    }
+    let inside = worlds
+        .iter()
+        .filter_map(|we| Some((&we.root, path.strip_prefix(&we.root).ok()?)))
+        .max_by_key(|(root, _)| root.as_os_str().len());
+    match inside {
+        Some((root, rel)) => format!("{}/{}", public_root(st, root), rel.display()),
+        None => path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 #[derive(Serialize)]
@@ -2101,6 +2754,7 @@ async fn tile(
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let tools = st.tools_enabled;
     let result = tokio::task::spawn_blocking(move || tile_blocking(&st, map, z, x, y, inm))
         .await
         .unwrap_or(Err("render task failed".into()));
@@ -2125,8 +2779,19 @@ async fn tile(
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => tile_failed(tools, e),
     }
+}
+
+/// A tile that failed on the server. The error names host paths, which a
+/// password-protected server keeps from its visitors (as `public_path` does
+/// for the API): there it goes to the log, and the body only says so.
+fn tile_failed(tools_enabled: bool, e: String) -> Response {
+    if tools_enabled {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    }
+    eprintln!("tile: {e}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "tile failed").into_response()
 }
 
 /// What `tile_blocking` answers: a body with its ETag, or just the ETag when
@@ -2139,14 +2804,25 @@ enum TileResp {
 /// The browser-facing tile identity. Besides the coordinates and content
 /// stamp it carries the layer directory's hash: MapIds are positional, so
 /// after a roots change the same URL can point at a different world — an
-/// mtime collision must not let a stale browser entry revalidate.
+/// mtime collision must not let a stale browser entry revalidate. The renderer
+/// version closes it: content stamps are file mtimes, the same across
+/// releases, so a release that draws differently must not get a 304.
 fn tile_etag(dir_hash: u64, z: i32, x: i32, y: i32, stamp: u64) -> String {
-    format!("\"{z}.{x}.{y}.{stamp}.{dir_hash:x}\"")
+    format!(
+        "\"{z}.{x}.{y}.{stamp}.{dir_hash:x}.{}\"",
+        pyramid::RENDER_ALGO_VERSION
+    )
 }
 
+/// If-None-Match takes the weak comparison (RFC 9110 13.1.2): a proxy that
+/// marks a validator `W/` still names the same bytes.
 fn inm_matches(inm: &Option<String>, etag: &str) -> bool {
-    inm.as_deref()
-        .is_some_and(|v| v.split(',').any(|c| c.trim() == etag))
+    inm.as_deref().is_some_and(|v| {
+        v.split(',').any(|c| {
+            let c = c.trim();
+            c.strip_prefix("W/").unwrap_or(c) == etag
+        })
+    })
 }
 
 fn hash_path(p: &Path) -> u64 {
@@ -2160,7 +2836,13 @@ fn hash_path(p: &Path) -> u64 {
 /// 1x1) so browsers never draw scaling/outline artifacts for empty areas.
 fn empty_tile_png() -> &'static [u8] {
     static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    PNG.get_or_init(|| encode_png(&vec![0u8; TILE * TILE * 4]).expect("empty tile"))
+    PNG.get_or_init(|| {
+        encode_png(
+            &vec![0u8; TILE * TILE * 4],
+            png::DeflateCompression::Level(3),
+        )
+        .expect("empty tile")
+    })
 }
 
 type IndexHandle = (
@@ -2176,7 +2858,18 @@ struct IndexSlot {
     ready: std::sync::Condvar,
 }
 
+/// The key a map's region index is cached under. The index is a listing of
+/// the layer folder, which the see-through-roof view shares with the plain
+/// one, and live invalidation only ever names the roofless id.
+fn index_key(map: &MapId) -> MapId {
+    MapId {
+        roof: None,
+        ..map.clone()
+    }
+}
+
 fn get_index(st: &AppState, map: &MapId) -> Result<IndexHandle, String> {
+    let map = &index_key(map);
     loop {
         if let Some(cache) = st.indexes.read().unwrap().get(map) {
             return Ok((cache.index.clone(), cache.gen, cache.buckets.clone()));
@@ -2250,14 +2943,26 @@ fn build_index(st: &AppState, map: &MapId) -> Result<IndexHandle, String> {
     // changes there itself), or pushed its ring entries before the read
     // below — either way nothing raced past both.
     let buckets = Arc::new(build_buckets(&index));
-    st.indexes.write().unwrap().insert(
-        map.clone(),
-        MapCache {
-            index: index.clone(),
-            gen,
-            buckets: buckets.clone(),
-        },
-    );
+    {
+        // A rescan may have re-dealt this positional id while the folder was
+        // listed. Checked against the installed list with it read-locked, so
+        // a rescan has either swapped already (and the id must still name
+        // this folder) or swaps after the insert, and then the id keeps its
+        // folder or every index is cleared.
+        let installed = st.worlds.read().unwrap();
+        if live::map_dir(&installed, map).as_deref() != Some(dir.as_path()) {
+            return Ok((index, gen, buckets));
+        }
+        st.indexes.write().unwrap().insert(
+            map.clone(),
+            MapCache {
+                index: index.clone(),
+                gen,
+                buckets: buckets.clone(),
+                built: std::time::Instant::now(),
+            },
+        );
+    }
     let replay: Vec<(i32, i32)> = {
         let ring = st.recent.lock().unwrap();
         ring.iter()
@@ -2280,8 +2985,12 @@ fn build_index(st: &AppState, map: &MapId) -> Result<IndexHandle, String> {
         let fixed = Arc::new(fixed);
         let fixed_buckets = Arc::new(build_buckets(&fixed));
         if let Some(cache) = st.indexes.write().unwrap().get_mut(map) {
-            cache.index = fixed.clone();
-            cache.buckets = fixed_buckets.clone();
+            // After a rescan cleared it, the id may hold another folder's
+            // index by now.
+            if cache.index.dir == dir {
+                cache.index = fixed.clone();
+                cache.buckets = fixed_buckets.clone();
+            }
         }
         return Ok((fixed, gen, fixed_buckets));
     }
@@ -2307,7 +3016,7 @@ fn tile_blocking(
             .indexes
             .read()
             .unwrap()
-            .get(&map)
+            .get(&index_key(&map))
             .map(|c| c.index.clone());
         let (dir, meta) = match &indexed {
             Some(index) => match index.entries.get(&(x, y)) {
@@ -2359,9 +3068,18 @@ fn tile_blocking(
             if let Some(hit) = st.tiles.lock().unwrap().get(&key) {
                 return Ok((hit.clone(), meta.mtime_ms));
             }
-            let encoded = match render_native(st, &map, &path)? {
-                None => None,
-                Some(buf) => Some(Arc::new(encode_png(&buf)?)),
+            let encoded = {
+                let _permit = st.native_renders.enter();
+                // Rendered once per region version and then cached and
+                // re-sent to every viewer, so the slower, much smaller
+                // deflate pays for itself.
+                match render_native(st, &map, &path)? {
+                    None => None,
+                    Some(buf) => Some(Arc::new(encode_png(
+                        &buf,
+                        png::DeflateCompression::Level(3),
+                    )?)),
+                }
             };
             let size = encoded.as_ref().map(|p| p.len()).unwrap_or(0) + 64;
             st.tiles
@@ -2375,15 +3093,16 @@ fn tile_blocking(
 
     let (index, gen, buckets) = get_index(st, &map)?;
     let dir_hash = hash_path(&index.dir);
-    // Mid-zoom tiles decode every covered region on each compose, and their
-    // content depends only on those regions — never on cache warmth (the cold
-    // budget can't be exceeded at <= 64 regions). Stamping them by the
-    // covered regions instead of the map generation keeps them cached (and
+    // A tile covering at most WARM_SYNC_BUDGET regions (z >= -5) always
+    // composes every one of them, decoded or from thumbnails, so its content
+    // depends only on those regions — never on cache warmth. Stamping it by
+    // the covered regions instead of the map generation keeps it cached (and
     // lets browsers revalidate) across the generation bumps that live play
-    // and warm-up produce for unrelated areas.
+    // and warm-up produce for unrelated areas. Deeper tiles can fall back to
+    // coverage rectangles or stale imagery, so they keep the generation.
     let span = 1i64 << (-z);
-    let full_tier = (TILE >> (-z)) > THUMB;
-    let stamp = if full_tier {
+    let content_stamped = span * span <= WARM_SYNC_BUDGET as i64;
+    let stamp = if content_stamped {
         let mut in_range =
             regions_in_range(&index, &buckets, x as i64 * span, y as i64 * span, span);
         // Bucket order is HashMap order, which changes with every index
@@ -2424,10 +3143,11 @@ fn tile_blocking(
             return Ok((hit.clone(), stamp));
         }
         let composed = tile_rgba(st, &index, &buckets, &map, z, x, y)?;
+        let fast = png::DeflateCompression::FdeflateUltraFast;
         let (encoded, imagery): (EncodedTile, bool) = match composed {
             Composed::Empty => (None, false),
-            Composed::Imagery(buf) => (Some(Arc::new(encode_png(&buf)?)), true),
-            Composed::Rects(buf) => (Some(Arc::new(encode_png(&buf)?)), false),
+            Composed::Imagery(buf) => (Some(Arc::new(encode_png(&buf, fast)?)), true),
+            Composed::Rects(buf) => (Some(Arc::new(encode_png(&buf, fast)?)), false),
             // Cached imagery from before the caches went cold; still imagery.
             Composed::Stale(png) => (Some(png), true),
         };
@@ -2530,20 +3250,6 @@ fn store_dir(index: &RegionIndex, map: &MapId) -> String {
     }
 }
 
-/// Drops the bbox-prefetch memo for one tile (see the compose path).
-fn forget_prefetch(
-    st: &AppState,
-    index: &RegionIndex,
-    map: &MapId,
-    x0: i64,
-    y0: i64,
-    span: i64,
-    tier: Tier,
-) {
-    let key = (store_dir(index, map), x0, y0, span, tier == Tier::Thumb);
-    lock_ok(&st.prefetched).remove(&key);
-}
-
 fn thumb_key(map: &MapId, rx: i32, rz: i32, mtime_ms: u64) -> ThumbKey {
     ThumbKey {
         map: map.clone(),
@@ -2572,19 +3278,24 @@ fn prefetch_store(
     let rx1 = i32::try_from(x0 + span - 1).unwrap_or(i32::MAX);
     let rz1 = i32::try_from(y0 + span - 1).unwrap_or(i32::MAX);
     let dir = store_dir(index, map);
-    // A deep tile's bbox can cover most of the store; loading it again when
-    // nothing has been written since the last time cannot find anything new.
+    // A deep tile's bbox can cover most of the store; loading it again cannot
+    // find anything new until the RAM tier has dropped something (see
+    // `prefetched`). Read before the load, so an eviction during it counts.
     let pf_key = (dir.clone(), x0, y0, span, tier == Tier::Thumb);
-    let writes_now = store.writes();
+    let evictions = match tier {
+        Tier::Thumb => st.thumbs.lock().unwrap().evictions(),
+        Tier::Mip => st.mips.lock().unwrap().evictions(),
+        Tier::Full => return,
+    };
     {
         let mut seen = st.prefetched.lock().unwrap();
-        if seen.get(&pf_key) == Some(&writes_now) {
+        if seen.get(&pf_key) == Some(&evictions) {
             return;
         }
         if seen.len() > 4096 {
             seen.clear();
         }
-        seen.insert(pf_key, writes_now);
+        seen.insert(pf_key, evictions);
     }
     let rows = store.load_bbox(&dir, rx0, rz0, rx1, rz1, tier == Tier::Thumb);
     if rows.is_empty() {
@@ -2600,7 +3311,7 @@ fn prefetch_store(
                 }
                 let key = thumb_key(map, rx, rz, mtime);
                 if thumbs.get(&key).is_none() {
-                    let size = blob.len();
+                    let size = blob.len() + THUMB_ENTRY_OVERHEAD;
                     thumbs.put(key, Arc::new(blob), size);
                 }
             }
@@ -2614,7 +3325,7 @@ fn prefetch_store(
                 }
                 let key = thumb_key(map, rx, rz, mtime);
                 if mips.get(&key).is_none() {
-                    let size = blob.len();
+                    let size = blob.len() + THUMB_ENTRY_OVERHEAD;
                     mips.put(key, Arc::new(blob), size);
                 }
             }
@@ -2687,19 +3398,21 @@ fn tile_rgba(
             Tier::Full
         };
         let mut cold = cold_regions(st, map, &in_range, tier);
-        // A bbox prefetch is one big query; worth it only when the compose
-        // would otherwise be refused. Small cold sets are served by the
-        // per-region store lookups inside the compose itself.
-        if cold.len() > WARM_SYNC_BUDGET && tier != Tier::Full {
+        // A bbox prefetch is one query for the whole tile; otherwise the
+        // compose looks each cold region up on its own, and all those lookups
+        // queue on the store's one read connection. A 32px-tier bbox is at
+        // most 32x32 regions, a few ms to read, so a cold screen after a
+        // restart prefetches. A mip-tier bbox can hold tens of thousands of
+        // rows, mostly warm ones, so it is read only when the compose would
+        // otherwise be refused.
+        let prefetch_over = match tier {
+            Tier::Thumb => PREFETCH_MIN,
+            Tier::Mip => WARM_SYNC_BUDGET,
+            Tier::Full => usize::MAX,
+        };
+        if cold.len() > prefetch_over {
             prefetch_store(st, index, map, x0, y0, span, tier);
             cold = cold_regions(st, map, &cold, tier);
-            if cold.len() > WARM_SYNC_BUDGET {
-                // The memo assumes what the prefetch loaded is still in the
-                // RAM tier. Still cold means it is not (evicted, or never
-                // stored): the next request must ask the store again rather
-                // than skip on an unchanged write count.
-                forget_prefetch(st, index, map, x0, y0, span, tier);
-            }
         }
         // Decoding thousands of cold regions inline means a viewer staring at
         // nothing for a minute. Past the synchronous budget, answer now — with
@@ -3117,7 +3830,7 @@ fn warm_job(st: &Arc<AppState>, job: WarmJob) {
             // coverage-rectangle answers have to be retired before telling the
             // viewer to re-fetch — otherwise it would just get them again.
             // Re-rendering is cheap now: the thumbnails are warm.
-            if let Some(cache) = st.indexes.write().unwrap().get_mut(&job.map) {
+            if let Some(cache) = st.indexes.write().unwrap().get_mut(&index_key(&job.map)) {
                 cache.gen = st.generation.fetch_add(1, Ordering::Relaxed) + 1;
             }
             live::emit_tiles(st, &job.map, Some(&built), true);
@@ -3136,6 +3849,43 @@ fn warm_job(st: &Arc<AppState>, job: WarmJob) {
                 return;
             }
         }
+    }
+}
+
+/// A counting gate: at most `permits` holders at once, later callers wait.
+struct RenderGate {
+    free: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+/// One holder's place in a [`RenderGate`], given back on drop (panics too).
+struct RenderPermit<'a>(&'a RenderGate);
+
+impl RenderGate {
+    fn new(permits: usize) -> Self {
+        RenderGate {
+            free: Mutex::new(permits.max(1)),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> RenderPermit<'_> {
+        let mut free = lock_ok(&self.free);
+        while *free == 0 {
+            free = self
+                .ready
+                .wait(free)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *free -= 1;
+        RenderPermit(self)
+    }
+}
+
+impl Drop for RenderPermit<'_> {
+    fn drop(&mut self) {
+        *lock_ok(&self.0.free) += 1;
+        self.0.ready.notify_one();
     }
 }
 
@@ -3231,12 +3981,14 @@ fn note_unreadable(st: &AppState, path: &std::path::Path, reason: &str) {
 
 /// Everything the server knows is wrong with the data it is serving.
 async fn api_diagnostics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let unreadable: Vec<_> = st
-        .unreadable
-        .lock()
-        .unwrap()
+    let unreadable: Vec<(String, String)> = st.unreadable.lock().unwrap().iter().cloned().collect();
+    let worlds = st.worlds.read().unwrap().clone();
+    let unreadable: Vec<_> = unreadable
         .iter()
-        .map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason }))
+        .map(|(path, reason)| {
+            let path = public_path(&st, &worlds, Path::new(path));
+            serde_json::json!({ "path": path, "reason": reason })
+        })
         .collect();
     let (tile_entries, tile_bytes) = {
         let t = st.tiles.lock().unwrap();
@@ -3291,12 +4043,16 @@ fn region_thumb(
         if let Some((t32, t8)) = store.load_one(&dir, rx, rz, mtime_ms) {
             if t32.len() == THUMB * THUMB * 4 && t8.len() == MIP * MIP * 4 {
                 let thumb = Arc::new(t32);
-                st.thumbs
+                st.thumbs.lock().unwrap().put(
+                    key.clone(),
+                    thumb.clone(),
+                    thumb.len() + THUMB_ENTRY_OVERHEAD,
+                );
+                let mip = Arc::new(t8);
+                st.mips
                     .lock()
                     .unwrap()
-                    .put(key.clone(), thumb.clone(), thumb.len());
-                let mip = Arc::new(t8);
-                st.mips.lock().unwrap().put(key, mip.clone(), mip.len());
+                    .put(key, mip.clone(), mip.len() + THUMB_ENTRY_OVERHEAD);
                 return Some(thumb);
             }
         }
@@ -3316,11 +4072,15 @@ fn region_thumb(
             Arc::new(vec![0u8; MIP * MIP * 4]),
         ),
     };
-    st.thumbs
+    st.thumbs.lock().unwrap().put(
+        key.clone(),
+        thumb.clone(),
+        thumb.len() + THUMB_ENTRY_OVERHEAD,
+    );
+    st.mips
         .lock()
         .unwrap()
-        .put(key.clone(), thumb.clone(), thumb.len());
-    st.mips.lock().unwrap().put(key, mip.clone(), mip.len());
+        .put(key, mip.clone(), mip.len() + THUMB_ENTRY_OVERHEAD);
     if let Some(store) = &st.pyramid {
         store.put(pyramid::ThumbRow {
             dir: store_dir(index, map),
@@ -3351,7 +4111,10 @@ fn region_mip(
     }
     if let Some(thumb) = st.thumbs.lock().unwrap().get(&key).cloned() {
         let mip = Arc::new(downscale_box_from(&thumb, THUMB, MIP));
-        st.mips.lock().unwrap().put(key, mip.clone(), mip.len());
+        st.mips
+            .lock()
+            .unwrap()
+            .put(key, mip.clone(), mip.len() + THUMB_ENTRY_OVERHEAD);
         return Some(mip);
     }
     // region_thumb fills both tiers (store hit or fresh decode).
@@ -3434,6 +4197,7 @@ async fn highlight_tile(
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let tools = st.tools_enabled;
     let result = tokio::task::spawn_blocking(move || {
         highlight_tile_blocking(&st, w, &db, d, z, x, y, tint, inm)
     })
@@ -3458,7 +4222,7 @@ async fn highlight_tile(
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => tile_failed(tools, e),
     }
 }
 
@@ -3472,21 +4236,24 @@ async fn highlight_tile(
 /// Answering those with 500 leaves the overlay dark and the log full; a hole
 /// is what the rest of the map does with data it cannot read.
 ///
-/// Stamped with the roots epoch, which is bumped by exactly the rescans that
-/// could supply the missing dimension or database — so the browser revalidates
-/// when that changes and never in between.
+/// Stamped with the world-list version, which is bumped by exactly the rescans
+/// that could supply the missing dimension or database — so the browser
+/// revalidates when that changes and never in between. The caller reads it
+/// before its world-list snapshot: read after, a rescan in between would stamp
+/// the old list's empty answer with the new version, and it would never be
+/// refetched.
 ///
 /// The ETag carries no world/dim/db identity on purpose: every empty tile at a
 /// coordinate is the same transparent PNG, so one browser cache entry serves
 /// all of them. `dir_hash = 0` is that shared namespace, and a tile with
 /// something to draw cannot fall into it — its stamp is a file mtime in
-/// epoch-milliseconds while this one is the roots epoch, a counter that starts
-/// at 1 and only advances a step per rescan; the hash of a real database path
-/// is a second, independent separator. If this ever returns anything but
+/// epoch-milliseconds while this one is the world-list version, a counter that
+/// starts at 1 and only advances a step per rescan; the hash of a real database
+/// path is a second, independent separator. If this ever returns anything but
 /// `empty_tile_png()`, it has to hash its identity in the way the drawn path
 /// does. `the_empty_overlay_etag_namespace_stays_separate` guards both halves.
-fn empty_highlight_tile(st: &AppState, z: i32, x: i32, y: i32, inm: &Option<String>) -> TileResp {
-    let etag = tile_etag(0, z, x, y, st.epoch.load(Ordering::Relaxed));
+fn empty_highlight_tile(version: u64, z: i32, x: i32, y: i32, inm: &Option<String>) -> TileResp {
+    let etag = tile_etag(0, z, x, y, version);
     if inm_matches(inm, &etag) {
         TileResp::NotModified(etag)
     } else {
@@ -3541,9 +4308,10 @@ fn highlight_tile_blocking(
     tint: Option<u32>,
     inm: Option<String>,
 ) -> Result<TileResp, String> {
+    let version = st.worlds_version.load(Ordering::SeqCst);
     let worlds = st.worlds.read().unwrap().clone();
     let Some(we) = worlds.get(w) else {
-        return Ok(empty_highlight_tile(st, z, x, y, &inm));
+        return Ok(empty_highlight_tile(version, z, x, y, &inm));
     };
     let Some(dim_key) = we
         .world
@@ -3552,11 +4320,11 @@ fn highlight_tile_blocking(
         .and_then(|dim| dim.dimension.as_ref())
         .map(|dd| dd.resource_key())
     else {
-        return Ok(empty_highlight_tile(st, z, x, y, &inm));
+        return Ok(empty_highlight_tile(version, z, x, y, &inm));
     };
 
     let Some((db, mtime)) = get_db(st, w, we, db_name)? else {
-        return Ok(empty_highlight_tile(st, z, x, y, &inm));
+        return Ok(empty_highlight_tile(version, z, x, y, &inm));
     };
     // Resolve the colour before it reaches either cache, so an explicit
     // `c=` that happens to equal the default shares the default's entries
@@ -3605,66 +4373,82 @@ fn highlight_tile_blocking(
         return Ok(TileResp::Full(hit.clone(), etag));
     }
 
-    // Tile spans 2^-z regions = 2^-z * 32 chunks per axis.
-    let chunks_per_tile = (1i64 << (-z)) * 32;
-    let cx0 = x as i64 * chunks_per_tile;
-    let cz0 = y as i64 * chunks_per_tile;
-    let grid = {
-        let db = db.lock().unwrap();
-        match db.table_for_dimension(&dim_key) {
-            None => None,
-            Some(table) => Some(db.tile_grid(
-                &table,
-                &xaero_db::TileQuery::new(db_name, cx0, cz0, chunks_per_tile, TILE),
-            )?),
+    // A `db` event makes every viewer refetch the same overlay tiles at once;
+    // without single-flight each would rerun the same aggregation, one after
+    // another on the DB handle's mutex.
+    single_flight(st, &key, || {
+        if let Some(hit) = st.tiles.lock().unwrap().get(&key) {
+            return Ok((hit.clone(), mtime));
         }
-    };
-    // The old path pulled every matching row into memory: one world-zoom tile
-    // over the real NewChunks DB materialised 14 million of them (~336 MB).
-    // tile_grid aggregates per output cell inside SQLite instead, so a tile
-    // costs the same no matter how many chunks it covers.
-    let encoded = match grid {
-        Some(g) if !g.is_empty() => {
-            let mut rgba = vec![0u8; TILE * TILE * 4];
-            let lava = xaero_db::LavaColumnStyle::default();
-            // LavaColumns stores a column height in the `foundTime` column, not
-            // a timestamp; drawing every row would paint 92% of the map that
-            // the game deliberately hides.
-            let by_height = xaero_db::highlight_semantics(db_name).prefers_max();
-            for cz in 0..g.cells {
-                for cx in 0..g.cells {
-                    if g.count_at(cx, cz) == 0 {
-                        continue;
-                    }
-                    let alpha = if by_height {
-                        match g.value_at(cx, cz).and_then(|h| lava.alpha(h)) {
-                            Some(a) => a,
-                            None => continue,
+        // Tile spans 2^-z regions = 2^-z * 32 chunks per axis.
+        let chunks_per_tile = (1i64 << (-z)) * 32;
+        let cx0 = x as i64 * chunks_per_tile;
+        let cz0 = y as i64 * chunks_per_tile;
+        let grid = {
+            let db = db.lock().unwrap();
+            match db.table_for_dimension(&dim_key) {
+                None => None,
+                Some(table) => Some(db.tile_grid(
+                    &table,
+                    &xaero_db::TileQuery::new(db_name, cx0, cz0, chunks_per_tile, TILE),
+                )?),
+            }
+        };
+        // The old path pulled every matching row into memory: one world-zoom
+        // tile over the real NewChunks DB materialised 14 million of them
+        // (~336 MB). tile_grid aggregates per output cell inside SQLite
+        // instead, so a tile costs the same no matter how many chunks it
+        // covers.
+        let encoded = match grid {
+            Some(g) if !g.is_empty() => {
+                let mut rgba = vec![0u8; TILE * TILE * 4];
+                let lava = xaero_db::LavaColumnStyle::default();
+                // LavaColumns stores a column height in the `foundTime`
+                // column, not a timestamp; drawing every row would paint 92%
+                // of the map that the game deliberately hides.
+                let by_height = xaero_db::highlight_semantics(db_name).prefers_max();
+                for cz in 0..g.cells {
+                    for cx in 0..g.cells {
+                        if g.count_at(cx, cz) == 0 {
+                            continue;
                         }
-                    } else {
-                        HL_ALPHA
-                    };
-                    for dy in 0..g.cell_px {
-                        for dx in 0..g.cell_px {
-                            let (ax, ay) = (cx * g.cell_px + dx, cz * g.cell_px + dy);
-                            if ax < TILE && ay < TILE {
-                                let i = (ay * TILE + ax) * 4;
-                                rgba[i] = color[0];
-                                rgba[i + 1] = color[1];
-                                rgba[i + 2] = color[2];
-                                rgba[i + 3] = alpha;
+                        let alpha = if by_height {
+                            match g.value_at(cx, cz).and_then(|h| lava.alpha(h)) {
+                                Some(a) => a,
+                                None => continue,
+                            }
+                        } else {
+                            HL_ALPHA
+                        };
+                        for dy in 0..g.cell_px {
+                            for dx in 0..g.cell_px {
+                                let (ax, ay) = (cx * g.cell_px + dx, cz * g.cell_px + dy);
+                                if ax < TILE && ay < TILE {
+                                    let i = (ay * TILE + ax) * 4;
+                                    rgba[i] = color[0];
+                                    rgba[i + 1] = color[1];
+                                    rgba[i + 2] = color[2];
+                                    rgba[i + 3] = alpha;
+                                }
                             }
                         }
                     }
                 }
+                Some(Arc::new(encode_png(
+                    &rgba,
+                    png::DeflateCompression::FdeflateUltraFast,
+                )?))
             }
-            Some(Arc::new(encode_png(&rgba)?))
-        }
-        _ => None,
-    };
-    let size = encoded.as_ref().map(|p| p.len()).unwrap_or(0) + 64;
-    st.tiles.lock().unwrap().put(key, encoded.clone(), size);
-    Ok(TileResp::Full(encoded, etag))
+            _ => None,
+        };
+        let size = encoded.as_ref().map(|p| p.len()).unwrap_or(0) + 64;
+        st.tiles
+            .lock()
+            .unwrap()
+            .put(key.clone(), encoded.clone(), size);
+        Ok((encoded, mtime))
+    })
+    .map(|(tile, _)| TileResp::Full(tile, etag))
 }
 
 /// Locks a std mutex, taking the data back from a poisoned one: a panic in
@@ -3680,13 +4464,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn encode_png(rgba: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_png(rgba: &[u8], deflate: png::DeflateCompression) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(64 * 1024);
     {
         let mut enc = png::Encoder::new(&mut out, TILE as u32, TILE as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
+        enc.set_deflate_compression(deflate);
         let mut w = enc.write_header().map_err(|e| e.to_string())?;
         w.write_image_data(rgba).map_err(|e| e.to_string())?;
     }
@@ -3696,6 +4480,384 @@ fn encode_png(rgba: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server state over `roots` as `run` builds it, with the config and the
+    /// ingest dir under `dir`, no pyramid store and no vault.
+    pub(crate) fn test_state(roots: &[PathBuf], dir: &Path) -> Arc<AppState> {
+        let config_path = dir.join("config.json");
+        let (fs_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(AppState {
+            worlds: RwLock::new(Arc::new(discover_worlds(roots))),
+            ct: ColorTable::parse(COLORTABLE).unwrap(),
+            indexes: RwLock::new(HashMap::new()),
+            tiles: Mutex::new(ByteLru::new(64, 8 << 20)),
+            thumbs: Mutex::new(ByteLru::new(1024, 8 << 20)),
+            mips: Mutex::new(ByteLru::new(1024, 8 << 20)),
+            pyramid: None,
+            stale_stamps: Mutex::new(HashMap::new()),
+            unreadable: Mutex::new(VecDeque::new()),
+            inflight: Mutex::new(HashMap::new()),
+            native_renders: RenderGate::new(4),
+            index_inflight: Mutex::new(HashMap::new()),
+            prefetched: Mutex::new(HashMap::new()),
+            warm: WarmQueue {
+                jobs: Mutex::new(VecDeque::new()),
+                running: AtomicBool::new(false),
+            },
+            dbs: Mutex::new(HashMap::new()),
+            vault: None,
+            generation: AtomicU64::new(1 << 40),
+            epoch: AtomicU64::new(1),
+            worlds_version: AtomicU64::new(1),
+            atlas_dir: None,
+            atlas_sets: Vec::new(),
+            tools_enabled: true,
+            path_key: std::hash::RandomState::new(),
+            jobs: Mutex::new(HashMap::new()),
+            next_job: AtomicU64::new(1),
+            live: live::LiveState::new(fs_tx),
+            ingest: ingest::IngestState::new(HashMap::new()),
+            preview: preview::PreviewState::new(),
+            ingest_dir: dir.join("ingest"),
+            ingest_no_caves: false,
+            loopback_exempt: true,
+            listen: ServerConfig::default().bind,
+            cli_roots: roots.to_vec(),
+            config: Mutex::new(ConfigCache {
+                file: config::load(&config_path).unwrap(),
+                stamp: config::file_stamp(&config_path),
+                last_stat: std::time::Instant::now(),
+            }),
+            config_path,
+            watcher: Mutex::new(None),
+            recent: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// A fresh scratch dir for one test.
+    pub(crate) fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xt-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        canon(&dir)
+    }
+
+    fn mkdirs(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    fn surface(world: usize) -> MapId {
+        MapId {
+            world,
+            dim: 0,
+            mw: 0,
+            cave: None,
+            roof: None,
+        }
+    }
+
+    /// Fills every positional cache for one map, as a viewer zoomed out over it
+    /// would have.
+    fn warm(st: &AppState, map: &MapId) {
+        let dir = live::map_dir(&st.worlds.read().unwrap(), map).unwrap();
+        let index = Arc::new(index_regions(&dir).unwrap());
+        let buckets = Arc::new(build_buckets(&index));
+        st.indexes.write().unwrap().insert(
+            map.clone(),
+            MapCache {
+                index,
+                gen: 7,
+                buckets,
+                built: std::time::Instant::now(),
+            },
+        );
+        let key = TileKey {
+            map: map.clone(),
+            db: None,
+            tint: 0,
+            z: -4,
+            x: 0,
+            y: 0,
+            stamp: 7,
+        };
+        st.tiles.lock().unwrap().put(key, None, 64);
+        let thumb = thumb_key(map, 0, 0, 1);
+        st.thumbs
+            .lock()
+            .unwrap()
+            .put(thumb.clone(), Arc::new(vec![0; 4]), 4);
+        st.mips.lock().unwrap().put(thumb, Arc::new(vec![0; 4]), 4);
+        st.stale_stamps
+            .lock()
+            .unwrap()
+            .insert((map.clone(), -4, 0, 0), 7);
+    }
+
+    fn cached(st: &AppState, map: &MapId) -> bool {
+        st.indexes.read().unwrap().contains_key(map)
+            && st.tiles.lock().unwrap().len() == 1
+            && st.thumbs.lock().unwrap().len() == 1
+            && st.mips.lock().unwrap().len() == 1
+            && st
+                .stale_stamps
+                .lock()
+                .unwrap()
+                .contains_key(&(map.clone(), -4, 0, 0))
+    }
+
+    #[tokio::test]
+    async fn a_rescan_that_only_appends_keeps_unrelated_maps_cached() {
+        let dir = scratch("append");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let world_a = a.join("world-map/Multiplayer_a");
+        mkdirs(&world_a.join("null/mw$default"));
+        std::fs::write(world_a.join("null/mw$default/0_0.zip"), b"x").unwrap();
+        mkdirs(&b);
+        let st = test_state(&[a.clone(), b.clone()], &dir);
+        let map = surface(0);
+        warm(&st, &map);
+        let (epoch, gen) = (
+            st.epoch.load(Ordering::SeqCst),
+            st.generation.load(Ordering::SeqCst),
+        );
+        let mut events = st.live.tx.subscribe();
+
+        // A new cave layer and a new dimension behind the existing one, a
+        // database, and a whole world in the root after this one.
+        mkdirs(&world_a.join("null/mw$default/caves/3"));
+        mkdirs(&world_a.join("DIM-1/mw$default"));
+        std::fs::write(world_a.join("XaeroPlusNewChunks.db"), b"").unwrap();
+        mkdirs(&b.join("world-map/Multiplayer_b/null/mw$default"));
+        rescan_roots(&st).await;
+
+        let worlds = st.worlds.read().unwrap().clone();
+        assert_eq!(worlds.len(), 2);
+        assert_eq!(worlds[0].world.dims.len(), 2);
+        assert!(cached(&st, &map), "an append dropped the archive's caches");
+        assert_eq!(st.epoch.load(Ordering::SeqCst), epoch);
+        assert_eq!(st.generation.load(Ordering::SeqCst), gen);
+        assert_eq!(st.worlds_version.load(Ordering::SeqCst), 2);
+        assert!(events.try_recv().unwrap().contains("\"state\""));
+
+        // A world that sorts first moves every id after it: all caches go.
+        mkdirs(&a.join("world-map/Multiplayer_0/null/mw$default"));
+        rescan_roots(&st).await;
+        assert!(st.indexes.read().unwrap().is_empty());
+        assert_eq!(st.tiles.lock().unwrap().len(), 0);
+        assert_eq!(st.thumbs.lock().unwrap().len(), 0);
+        assert_eq!(st.mips.lock().unwrap().len(), 0);
+        assert!(st.stale_stamps.lock().unwrap().is_empty());
+        assert_eq!(st.epoch.load(Ordering::SeqCst), epoch + 2);
+        assert_eq!(st.worlds_version.load(Ordering::SeqCst), 3);
+        assert!(events.try_recv().unwrap().contains("\"state\""));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `test_state` as a password-protected server builds it.
+    fn remote_state(roots: &[PathBuf], dir: &Path) -> Arc<AppState> {
+        let mut st = Arc::into_inner(test_state(roots, dir)).unwrap();
+        st.tools_enabled = false;
+        Arc::new(st)
+    }
+
+    /// The connection info of a browser on the server's own machine.
+    fn host_peer() -> axum::extract::ConnectInfo<SocketAddr> {
+        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000)))
+    }
+
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_password_mode_viewer_gets_no_host_paths() {
+        let dir = scratch("paths");
+        let root = dir.join("instances/A/.minecraft");
+        let world = root.join("world-map/Multiplayer_a");
+        mkdirs(&world.join("null/mw$default"));
+        let region = world.join("null/mw$default/0_0.zip");
+        let roots = std::slice::from_ref(&root);
+
+        let local = test_state(roots, &dir);
+        let state = body_json(
+            api_state(State(local.clone()), host_peer())
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(state["worlds"][0]["root"], root.display().to_string());
+        assert_eq!(state["worlds"][0]["mapPath"], world.display().to_string());
+        assert_eq!(state["ingestDir"], dir.join("ingest").display().to_string());
+
+        let remote = remote_state(roots, &dir);
+        let host = dir.display().to_string();
+        let state = body_json(
+            api_state(State(remote.clone()), host_peer())
+                .await
+                .into_response(),
+        )
+        .await;
+        let key = state["worlds"][0]["root"].as_str().unwrap().to_string();
+        assert!(
+            key.ends_with("/.minecraft") && !key.contains(&host),
+            "{key}"
+        );
+        assert!(state["worlds"][0]["mapPath"].is_null());
+        assert!(state["ingestDir"].is_null());
+        assert!(state["atlasDir"].is_null());
+        // The viewer matches world entries across rescans by this key.
+        let again = body_json(
+            api_state(State(remote.clone()), host_peer())
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(again["worlds"][0]["root"], key.as_str());
+        let resp = api_roots_get(State(remote.clone())).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        note_unreadable(&remote, &region, "bad");
+        let diag = body_json(api_diagnostics(State(remote)).await.into_response()).await;
+        let shown = diag["unreadable"][0]["path"].as_str().unwrap();
+        assert_eq!(
+            shown,
+            format!("{key}/world-map/Multiplayer_a/null/mw$default/0_0.zip")
+        );
+        note_unreadable(&local, &region, "bad");
+        let diag = body_json(api_diagnostics(State(local)).await.into_response()).await;
+        assert_eq!(diag["unreadable"][0]["path"], region.display().to_string());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn only_the_hosts_own_browser_under_lan_gets_the_network_address() {
+        let dir = scratch("lan-url");
+        let local = test_state(&[], &dir);
+        let state = body_json(api_state(State(local), host_peer()).await.into_response()).await;
+        assert_eq!(state["lan"], false);
+        assert!(state["lanUrl"].is_null());
+
+        let mut st = Arc::into_inner(remote_state(&[], &dir)).unwrap();
+        st.listen = ([0, 0, 0, 0], 45999).into();
+        let lan = Arc::new(st);
+        let friend = axum::extract::ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 50000)));
+        let state = body_json(api_state(State(lan.clone()), friend).await.into_response()).await;
+        assert_eq!(state["lan"], true);
+        assert!(state["lanUrl"].is_null());
+        let state = body_json(api_state(State(lan), host_peer()).await.into_response()).await;
+        assert_eq!(state["lan"], true);
+        match lan_ip() {
+            Some(ip) => assert_eq!(state["lanUrl"], format!("http://{ip}:45999")),
+            None => assert!(state["lanUrl"].is_null()),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn only_the_local_user_removes_markers() {
+        let dir = scratch("players");
+        let remote = remote_state(&[], &dir);
+        let req = PlayerRequest {
+            player: "Alice".into(),
+        };
+        let resp = api_players_remove(State(remote), axum::Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let local = test_state(&[], &dir);
+        let req = PlayerRequest {
+            player: "Alice".into(),
+        };
+        let resp = api_players_remove(State(local), axum::Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_foreign_page_cannot_post_without_a_body() {
+        let req = |method: &str, path: &str, origin: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:45746");
+            if let Some(o) = origin {
+                b = b.header(header::ORIGIN, o);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let evil = Some("http://evil.example");
+        assert!(cross_site_write(&req("POST", "/api/refresh", evil)));
+        assert!(cross_site_write(&req(
+            "POST",
+            "/api/vault/sync",
+            Some("null")
+        )));
+        assert!(cross_site_write(&req("DELETE", "/api/players", evil)));
+        // The viewer itself, the addon and curl send no foreign Origin.
+        let own = Some("http://127.0.0.1:45746");
+        assert!(!cross_site_write(&req("POST", "/api/refresh", own)));
+        assert!(!cross_site_write(&req("POST", "/api/refresh", None)));
+        assert!(!cross_site_write(&req("GET", "/api/state", evil)));
+        assert!(!cross_site_write(&req("POST", "/ingest/v1/position", evil)));
+    }
+
+    #[test]
+    fn one_address_holds_at_most_its_share_of_connections() {
+        let slots = PeerSlots::default();
+        let a: std::net::IpAddr = [192, 168, 1, 7].into();
+        let b: std::net::IpAddr = [192, 168, 1, 8].into();
+        let mut held: Vec<PeerSlot> = (0..PEER_CONN_CAP).map(|_| slots.take(a).unwrap()).collect();
+        assert!(slots.take(a).is_none());
+        let other = slots.take(b).unwrap();
+        held.pop();
+        held.push(slots.take(a).expect("a closed connection frees its slot"));
+        drop(held);
+        drop(other);
+        assert!(slots.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn positions_kept_only_when_nothing_moved() {
+        let dir = scratch("positions");
+        let world = dir.join("world-map/Multiplayer_a");
+        mkdirs(&world.join("null/mw$a"));
+        let roots = std::slice::from_ref(&dir);
+        let before = discover_worlds(roots);
+        // A multiworld that sorts before the existing one shifts its index.
+        mkdirs(&world.join("null/mw$0"));
+        let shifted = discover_worlds(roots);
+        assert!(!keeps_positions(&before, &shifted));
+        // One after it does not, and the two lists differ in shape.
+        std::fs::remove_dir(world.join("null/mw$0")).unwrap();
+        mkdirs(&world.join("null/mw$b"));
+        let appended = discover_worlds(roots);
+        assert!(keeps_positions(&before, &appended));
+        assert!(!keeps_positions(&appended, &before));
+        // An unchanged tree has the same shape both ways.
+        let again = discover_worlds(roots);
+        assert!(keeps_positions(&appended, &again) && keeps_positions(&again, &appended));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_roof_view_shares_the_plain_views_index() {
+        let dir = scratch("roof");
+        let world = dir.join("world-map/Multiplayer_a");
+        mkdirs(&world.join("null/mw$default"));
+        std::fs::write(world.join("null/mw$default/0_0.zip"), b"x").unwrap();
+        let st = test_state(std::slice::from_ref(&dir), &dir);
+        let roof = MapId {
+            roof: Some((95, 10)),
+            ..surface(0)
+        };
+        let (index, _, _) = get_index(&st, &roof).unwrap();
+        assert!(index.entries.contains_key(&(0, 0)));
+        let keys: Vec<MapId> = st.indexes.read().unwrap().keys().cloned().collect();
+        // Live invalidation only ever names the roofless id.
+        assert_eq!(keys, vec![surface(0)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn parses_overlay_tint_overrides() {
@@ -3737,8 +4899,8 @@ mod tests {
                 info.label
             );
         }
-        // 2. The stamp. An empty tile carries the roots epoch, which starts at
-        // 1 and takes one step per rescan; a drawn tile carries a file mtime
+        // 2. The stamp. An empty tile carries the world-list version, which
+        // starts at 1 and takes one step per rescan; a drawn tile carries a file mtime
         // in epoch-milliseconds. Reaching a real mtime would take ~1.7e12
         // rescans, and the other value an mtime can take — 0, for a file that
         // vanished under a cached handle — is below the epoch's floor.
@@ -3773,5 +4935,272 @@ mod tests {
             palette.iter().filter(|e| e.syncable).count(),
             palette.len() - 1
         );
+    }
+
+    /// Sets a region file's mtime to `secs` past the epoch.
+    fn stamp_file(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// `test_state` with a pyramid store under `dir`.
+    fn store_state(roots: &[PathBuf], dir: &Path) -> Arc<AppState> {
+        let mut st = Arc::into_inner(test_state(roots, dir)).unwrap();
+        st.pyramid = Some(pyramid::PyramidStore::open(&dir.join("pyramid.db")).unwrap());
+        Arc::new(st)
+    }
+
+    #[test]
+    fn a_weakened_or_listed_validator_still_revalidates() {
+        let etag = tile_etag(0xabc, 0, 3, 4, 1_750_000_000_000);
+        assert!(etag.ends_with(&format!(".{}\"", pyramid::RENDER_ALGO_VERSION)));
+        let inm = |v: &str| Some(v.to_string());
+        assert!(inm_matches(&inm(&etag), &etag));
+        assert!(inm_matches(&inm(&format!("W/{etag}")), &etag));
+        assert!(inm_matches(&inm(&format!("\"other\", W/{etag}")), &etag));
+        assert!(!inm_matches(&inm(&format!("W/W/{etag}")), &etag));
+        assert!(!inm_matches(&inm("\"other\""), &etag));
+        assert!(!inm_matches(&None, &etag));
+    }
+
+    #[test]
+    fn ui_files_carry_validators_and_only_hashed_assets_are_immutable() {
+        let none = header::HeaderMap::new();
+        let index = serve_ui("index.html", &none);
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()[header::CACHE_CONTROL], "no-cache");
+        let etag = index.headers()[header::ETAG].clone();
+        let mut revalidate = header::HeaderMap::new();
+        revalidate.insert(header::IF_NONE_MATCH, etag.clone());
+        let again = serve_ui("index.html", &revalidate);
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(again.headers()[header::ETAG], etag);
+
+        let asset = WEBUI
+            .get_dir("assets")
+            .and_then(|d| d.files().next())
+            .expect("webui/dist has no assets/");
+        let resp = serve_ui(asset.path().to_str().unwrap(), &none);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        // A name the build no longer has falls back to index.html, which must
+        // not be cached as if it were that hashed file.
+        let gone = serve_ui("assets/index-00000000.js", &none);
+        assert_eq!(gone.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(gone.headers()[header::ETAG], etag);
+    }
+
+    #[test]
+    fn a_tile_keeps_its_etag_until_a_region_in_it_changes() {
+        let dir = scratch("stamp");
+        let layer = dir.join("world-map/Multiplayer_a/null/mw$default");
+        mkdirs(&layer);
+        // Undecodable files are holes, but indexed regions all the same.
+        for (rx, rz) in [(0, 0), (1, 1), (100, 100)] {
+            let path = layer.join(format!("{rx}_{rz}.zip"));
+            std::fs::write(&path, b"x").unwrap();
+            stamp_file(&path, 1_700_000_000);
+        }
+        let st = test_state(std::slice::from_ref(&dir), &dir);
+        let map = surface(0);
+        let fetch =
+            |z: i32, inm: Option<String>| match tile_blocking(&st, map.clone(), z, 0, 0, inm)
+                .unwrap()
+            {
+                TileResp::Full(_, etag) => (etag, false),
+                TileResp::NotModified(etag) => (etag, true),
+            };
+        for (z, secs) in [
+            (0, 1_700_000_100),
+            (-3, 1_700_000_200),
+            (-4, 1_700_000_300),
+            (-5, 1_700_000_400),
+        ] {
+            let (first, _) = fetch(z, None);
+            // A change elsewhere: the index is rebuilt under a new generation.
+            stamp_file(&layer.join("100_100.zip"), secs);
+            st.indexes.write().unwrap().clear();
+            assert_eq!(fetch(z, Some(first.clone())), (first.clone(), true));
+            // A change inside the tile.
+            let inside = if z == 0 { "0_0.zip" } else { "1_1.zip" };
+            stamp_file(&layer.join(inside), secs);
+            st.indexes.write().unwrap().clear();
+            let (second, not_modified) = fetch(z, Some(first.clone()));
+            assert!(!not_modified && second != first, "z={z} kept {first}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_overlay_tile_joins_the_render_already_in_flight() {
+        let dir = scratch("hl-flight");
+        let world = dir.join("world-map/Multiplayer_a");
+        mkdirs(&world.join("DIM-1/mw$default"));
+        let db = "XaeroPlusPortals.db";
+        rusqlite::Connection::open(world.join(db))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE metadata (id INTEGER PRIMARY KEY, version INTEGER);
+                 INSERT INTO metadata VALUES (0, 2);
+                 CREATE TABLE \"minecraft:the_nether\" (x INTEGER, z INTEGER,
+                     foundTime INTEGER, PRIMARY KEY (x, z)) WITHOUT ROWID;
+                 INSERT INTO \"minecraft:the_nether\" VALUES (1, 1, 1700000000000);",
+            )
+            .unwrap();
+        let st = test_state(std::slice::from_ref(&dir), &dir);
+        let render = || highlight_tile_blocking(&st, 0, db, 0, 0, 0, 0, None, None).unwrap();
+        let TileResp::Full(Some(_), _) = render() else {
+            panic!("the overlay drew nothing");
+        };
+        let key = st
+            .tiles
+            .lock()
+            .unwrap()
+            .inner
+            .iter()
+            .next()
+            .unwrap()
+            .0
+            .clone();
+        st.tiles.lock().unwrap().clear();
+        // Another viewer's render of this tile is under way.
+        let theirs: EncodedTile = Some(Arc::new(vec![42]));
+        st.inflight.lock().unwrap().insert(
+            key.clone(),
+            Arc::new(TileSlot {
+                done: Mutex::new(Some(Ok((theirs.clone(), key.stamp)))),
+                ready: std::sync::Condvar::new(),
+            }),
+        );
+        let TileResp::Full(tile, _) = render() else {
+            panic!("no If-None-Match was sent");
+        };
+        assert_eq!(tile, theirs, "the overlay ran its own query");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_cold_thumb_tile_prefetches_and_the_memo_holds_until_ram_drops_something() {
+        let dir = scratch("prefetch");
+        let layer = dir.join("world-map/Multiplayer_a/null/mw$default");
+        mkdirs(&layer);
+        let regions: Vec<(i32, i32)> = (0..10)
+            .flat_map(|rx| (0..8).map(move |rz| (rx, rz)))
+            .collect();
+        for &(rx, rz) in &regions {
+            std::fs::write(layer.join(format!("{rx}_{rz}.zip")), b"x").unwrap();
+        }
+        let st = store_state(std::slice::from_ref(&dir), &dir);
+        let map = surface(0);
+        tile_blocking(&st, map.clone(), -4, 0, 0, None).unwrap();
+        let store = st.pyramid.as_ref().unwrap();
+        let (index, _, _) = get_index(&st, &map).unwrap();
+        let sdir = store_dir(&index, &map);
+        let landed = |rx: i32, rz: i32| {
+            let mtime = index.entries[&(rx, rz)].mtime_ms;
+            store.load_one(&sdir, rx, rz, mtime).is_some()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !regions.iter().all(|&(rx, rz)| landed(rx, rz)) {
+            assert!(std::time::Instant::now() < deadline, "writes never landed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // A restart: RAM is cold, the store is not. Eighty cold regions is
+        // past PREFETCH_MIN, so the tile reads its bbox in one go.
+        st.thumbs.lock().unwrap().clear();
+        st.mips.lock().unwrap().clear();
+        st.tiles.lock().unwrap().clear();
+        st.prefetched.lock().unwrap().clear();
+        tile_blocking(&st, map.clone(), -4, 0, 0, None).unwrap();
+        let memo_key = (sdir.clone(), 0, 0, 16, true);
+        let evictions = st.thumbs.lock().unwrap().evictions();
+        assert_eq!(
+            st.prefetched.lock().unwrap().get(&memo_key),
+            Some(&evictions)
+        );
+        assert_eq!(
+            st.thumbs.lock().unwrap().bytes(),
+            regions.len() * (THUMB * THUMB * 4 + THUMB_ENTRY_OVERHEAD)
+        );
+
+        // A row the RAM tier never held, written behind its back: store
+        // writes alone do not make the same bbox worth reading again...
+        let (rx, rz) = (12, 0);
+        std::fs::write(layer.join(format!("{rx}_{rz}.zip")), b"x").unwrap();
+        st.indexes.write().unwrap().clear();
+        let (index, _, _) = get_index(&st, &map).unwrap();
+        let mtime = index.entries[&(rx, rz)].mtime_ms;
+        store.put(pyramid::ThumbRow {
+            dir: sdir.clone(),
+            rx,
+            rz,
+            mtime_ms: mtime,
+            t32: vec![7; THUMB * THUMB * 4],
+            t8: vec![7; MIP * MIP * 4],
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.load_one(&sdir, rx, rz, mtime).is_none() {
+            assert!(std::time::Instant::now() < deadline, "write never landed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let key = thumb_key(&map, rx, rz, mtime);
+        prefetch_store(&st, &index, &map, 0, 0, 16, Tier::Thumb);
+        assert!(st.thumbs.lock().unwrap().get(&key).is_none());
+        // ...but once the tier has dropped something, it is.
+        st.thumbs.lock().unwrap().clear();
+        prefetch_store(&st, &index, &map, 0, 0, 16, Tier::Thumb);
+        assert!(st.thumbs.lock().unwrap().get(&key).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_lru_counts_what_leaves_it() {
+        let mut lru: ByteLru<u32, ()> = ByteLru::new(64, 8 << 20);
+        lru.put(1, (), 10);
+        lru.put(1, (), 20);
+        assert_eq!(lru.evictions(), 0, "replacing a value is not an eviction");
+        for k in 2..=64 {
+            lru.put(k, (), 10);
+        }
+        assert_eq!(lru.evictions(), 0);
+        lru.put(65, (), 10);
+        assert_eq!(lru.evictions(), 1, "the entry cap evicted one");
+        lru.put(66, (), 8 << 20);
+        let after_budget = lru.evictions();
+        assert!(after_budget > 2, "the byte budget evicted the rest");
+        lru.clear();
+        assert!(lru.evictions() > after_budget);
+    }
+
+    #[test]
+    fn the_render_gate_admits_only_its_permits() {
+        let gate = Arc::new(RenderGate::new(2));
+        let first = gate.enter();
+        let _second = gate.enter();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let _third = gate.enter();
+                tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a third render got in"
+        );
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a freed permit was not handed on");
+        waiter.join().unwrap();
     }
 }

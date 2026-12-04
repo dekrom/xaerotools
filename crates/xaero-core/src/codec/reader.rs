@@ -68,6 +68,12 @@ impl Framing {
     }
 }
 
+/// Ceiling on the chunk records one region may hold. A region has 8x8 chunk
+/// slots and the game writes each once; a file may legally repeat a marker,
+/// so the cap leaves room for that, but without one a stream that repeats a
+/// single small record inflates to gigabytes of pixels from a few kilobytes.
+const MAX_CHUNK_RECORDS: usize = 4 * REGION_CHUNKS * REGION_CHUNKS;
+
 /// Per-region decode state: the palettes being built plus the interning maps
 /// that keep legacy numeric ids from pushing one palette entry per pixel.
 struct Ctx<'a> {
@@ -106,6 +112,27 @@ impl Ctx<'_> {
     }
 }
 
+/// The `(major << 16) | minor` word that follows the 0xFF marker.
+fn read_version_word(rd: &mut Rd<'_>) -> Result<(u16, i32), CodecError> {
+    let packed = rd.i32().map_err(|_| CodecError::TruncatedHeader)?;
+    Ok((((packed >> 16) & 0xFFFF) as u16, packed & 0xFFFF))
+}
+
+/// The save version a region stream declares, from its first bytes alone.
+/// Pre-versioned saves report 0.0, as [`decode_region`] reports them; a
+/// version the decoder would refuse is returned as it stands.
+pub(super) fn stream_version(stream: &[u8]) -> Result<FormatVersion, CodecError> {
+    let mut rd = Rd::new(stream);
+    if rd.u8().map_err(|_| CodecError::Empty)? != 0xFF {
+        return Ok(FormatVersion { major: 0, minor: 0 });
+    }
+    let (major, minor) = read_version_word(&mut rd)?;
+    Ok(FormatVersion {
+        major,
+        minor: minor as u16,
+    })
+}
+
 pub fn decode_region(stream: &[u8]) -> Result<DecodedRegion, CodecError> {
     let mut rd = Rd::new(stream);
     let first = rd.u8().map_err(|_| CodecError::Empty)?;
@@ -113,9 +140,7 @@ pub fn decode_region(stream: &[u8]) -> Result<DecodedRegion, CodecError> {
     // A pre-versioned save has no marker and no version word: the first byte is
     // already a chunk marker. The game treats these as minor -1, major 0.
     let (framing, pending) = if first == 0xFF {
-        let packed = rd.i32().map_err(|_| CodecError::TruncatedHeader)?;
-        let major = ((packed >> 16) & 0xFFFF) as u16;
-        let minor = packed & 0xFFFF;
+        let (major, minor) = read_version_word(&mut rd)?;
         let flag_v2 = if major == 2 && minor >= 5 {
             rd.u8().map_err(|_| CodecError::TruncatedHeader)? == 1
         } else {
@@ -182,6 +207,12 @@ pub fn decode_region(stream: &[u8]) -> Result<DecodedRegion, CodecError> {
         };
         if marker & 0x88 != 0 {
             // Not a valid (cx<<4)|cz marker: corruption. Stop; report leftovers.
+            out.truncated = true;
+            out.trailing = rd.remaining() + 1;
+            return Ok(out);
+        }
+        if out.region.chunks.len() >= MAX_CHUNK_RECORDS {
+            // More records than any writer produces: stop, report leftovers.
             out.truncated = true;
             out.trailing = rd.remaining() + 1;
             return Ok(out);
@@ -415,4 +446,34 @@ fn read_overlay(rd: &mut Rd<'_>, framing: Framing, ctx: &mut Ctx<'_>) -> Result<
         });
     }
     Ok(ov)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 7.8 stream of `n` records of chunk (0,0), every tile absent.
+    fn repeated_chunk(n: usize) -> Vec<u8> {
+        let mut s = vec![0xFFu8];
+        s.extend_from_slice(&((7i32 << 16) | 8).to_be_bytes());
+        for _ in 0..n {
+            s.push(0x00);
+            s.extend(std::iter::repeat_n(0xFFu8, 16 * 4));
+        }
+        s
+    }
+
+    #[test]
+    fn chunk_records_are_capped() {
+        let full = decode_region(&repeated_chunk(MAX_CHUNK_RECORDS)).unwrap();
+        assert_eq!(full.region.chunks.len(), MAX_CHUNK_RECORDS);
+        assert!(!full.truncated && full.trailing == 0);
+
+        // One record more degrades like any other corruption: what was read
+        // is kept, and the record that was refused is reported as leftover.
+        let over = decode_region(&repeated_chunk(MAX_CHUNK_RECORDS + 1)).unwrap();
+        assert_eq!(over.region.chunks.len(), MAX_CHUNK_RECORDS);
+        assert!(over.truncated);
+        assert_eq!(over.trailing, 1 + 16 * 4);
+    }
 }
