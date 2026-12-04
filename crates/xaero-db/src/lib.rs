@@ -414,6 +414,12 @@ fn remove_db_files(path: &Path) -> Result<(), String> {
 /// snapshot, and no checkpoint of the source). Otherwise a plain file copy is
 /// exact, and far cheaper on a multi-gigabyte database.
 ///
+/// A rollback-journal database with anything in `<src>-journal` goes through
+/// SQLite too: a writer part-way through a transaction — running or killed —
+/// may already have put some of it into the main file, which is then not a
+/// database on its own. SQLite reads around a running writer and refuses a
+/// journal left by a dead one, which only a writable open can roll back.
+///
 /// Whatever is at `dest` is replaced together with its own sidecars — a
 /// `-wal` left behind by an interrupted run would be replayed over the fresh
 /// file — and the result is writable by its owner even when `src` is not.
@@ -424,7 +430,7 @@ pub fn snapshot_db(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     remove_db_files(dest)?;
-    if has_wal_rows(src) {
+    if has_wal_rows(src) || sidecar_pending(src, "-journal") {
         // Not `open_conn_readonly`: its `query_only` refuses VACUUM.
         let conn = Connection::open_with_flags(
             src,
@@ -441,7 +447,22 @@ pub fn snapshot_db(src: &Path, dest: &Path) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| {
                 let _ = remove_db_files(dest);
-                format!("snapshot {} -> {}: {e}", src.display(), dest.display())
+                let unfinished = sidecar_pending(src, "-journal")
+                    && matches!(
+                        &e,
+                        rusqlite::Error::SqliteFailure(f, _)
+                            if f.code == rusqlite::ErrorCode::ReadOnly
+                    );
+                let hint = if unfinished {
+                    " — its -journal holds an unfinished transaction; open it once with the program that wrote it, so that is rolled back"
+                } else {
+                    ""
+                };
+                format!(
+                    "snapshot {} -> {}: {e}{hint}",
+                    src.display(),
+                    dest.display()
+                )
             });
     }
     std::fs::copy(src, dest).map_err(|e| {
@@ -1014,6 +1035,55 @@ mod tests {
         let err = snapshot_db(&src, &src).unwrap_err();
         assert!(err.contains("onto itself"), "{err}");
         assert_eq!(overworld_rows(&src), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_refuses_a_main_file_holding_half_a_transaction() {
+        let dir = scratch("snaphot");
+        let live = dir.join("live.db");
+        let writer = Connection::open(&live).unwrap();
+        write_rows(&writer, 0..2);
+        let committed = std::fs::metadata(&live).unwrap().len();
+        // A transaction too big for the page cache: SQLite writes part of it
+        // into the main file before the commit, with the pages it replaced
+        // kept in the journal.
+        writer.pragma_update(None, "cache_size", 10).unwrap();
+        writer
+            .execute_batch(
+                "BEGIN; \
+                 WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 60000) \
+                 INSERT INTO \"minecraft:overworld\" SELECT i, i, 1000 FROM n",
+            )
+            .unwrap();
+        assert!(
+            std::fs::metadata(&live).unwrap().len() > committed,
+            "the transaction should have spilled into the main file"
+        );
+
+        // What a kill at this point leaves on disk.
+        let src = dir.join("XaeroPlusNewChunks.db");
+        std::fs::copy(&live, &src).unwrap();
+        std::fs::copy(sidecar(&live, "-journal"), sidecar(&src, "-journal")).unwrap();
+        drop(writer);
+        assert!(sidecar_pending(&src, "-journal"));
+
+        let dest = dir.join("out.db");
+        let err = snapshot_db(&src, &dest).unwrap_err();
+        assert!(err.contains("unfinished transaction"), "{err}");
+        assert!(!dest.exists(), "nothing may be left of a refused copy");
+
+        // A writable open rolls the journal back; then the copy is exact.
+        let rows: i64 = Connection::open(&src)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM \"minecraft:overworld\"", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert!(!sidecar_pending(&src, "-journal"));
+        snapshot_db(&src, &dest).unwrap();
+        assert_eq!(overworld_rows(&dest), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
