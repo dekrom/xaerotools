@@ -3018,11 +3018,13 @@ function renderMergeReport(r: MergeReport) {
         .map(escapeHtml)
         .join(', ')}</p>`
     : '';
+  const warnings = r.warnings.map((w) => `<p class="warn">${escapeHtml(w)}</p>`).join('');
   $('mg-report').innerHTML =
     `<p><b>${r.applied ? 'APPLIED' : 'Dry run'}</b> — ${r.world_pairs.length} world pair(s), ` +
     `${totals.a + totals.b} regions copied, ${totals.c} tile-merged, ` +
     `${r.dbs.length} DB(s), ${r.waypoint_files_merged} waypoint file(s), ${r.aux_copied} aux files.</p>` +
     aliases +
+    warnings +
     only +
     (rows
       ? `<table><thead><tr><th>world</th><th>dim</th><th>map</th><th>only A</th><th>only B</th><th>conflicts</th></tr></thead><tbody>${rows}</tbody></table>`
@@ -3038,9 +3040,15 @@ function renderDbReport(r: DbMergeReport) {
         }</td><td>${t.overlap}</td><td><b>${t.dest_rows_after}</b></td></tr>`
     )
     .join('');
+  const kept =
+    r.overlap_rule === 'tallest'
+      ? 'the tallest column (LavaColumns: foundTime is a height)'
+      : r.overlap_rule === 'base'
+        ? 'the row the base already has'
+        : 'the oldest foundTime';
   $('db-report').innerHTML =
     `<p><b>${r.applied ? 'APPLIED' : 'Dry run'}</b> — ${r.tables.length} table(s). ` +
-    `Overlaps keep the oldest foundTime.</p>` +
+    `Overlaps keep ${kept}.</p>` +
     `<table><thead><tr><th>table</th><th>base</th><th>+ sources</th><th>overlap</th><th>result</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 

@@ -443,8 +443,9 @@ fn merge_cmd(args: &[String]) {
         std::process::exit(2);
     });
     // The counter goes to stderr and is wiped before the report; a dry run
-    // only stats the trees and has nothing to wait for.
-    opts.progress = opts.apply && !json;
+    // only stats the trees and has nothing to wait for — unless --compat
+    // makes it read every region one side has for its save version.
+    opts.progress = (opts.apply || opts.compat) && !json;
     // The output guard (empty unless --resume, never inside a source) lives in
     // merge_to_output, so the web UI's merge tool is held to the same rule.
     let report = match xaero_merge::merge_to_output(&positional[0], &positional[1], &out, &opts) {
@@ -772,13 +773,15 @@ fn serve_cmd(args: &[String], open_default: bool) {
     let chosen = if lan || port_given {
         // Friends and clients already hold this port: moving would leave them
         // talking to whatever owns it now, quite possibly another instance.
-        if std::net::TcpListener::bind((host, port)).is_err() {
-            die(
+        match std::net::TcpListener::bind((host, port)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => die(
                 2,
                 &format!(
                     "port {port} is already in use (another XaeroTools?) — stop that program or pass a different --port"
                 ),
-            );
+            ),
+            Err(e) => die(2, &format!("cannot listen on port {port}: {e}")),
         }
         port
     } else {

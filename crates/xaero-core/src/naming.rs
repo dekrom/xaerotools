@@ -204,12 +204,13 @@ pub fn is_minimap_backup_dir_name(name: &str) -> bool {
 /// copying: `*.temp`, `*.outdated`, `*.xwmc` render caches, Xaero's
 /// `*.backup<n>` (and XaeroPlus's `*.backup<n>-xp-<n>`), Syncthing conflict
 /// copies, SQLite sidecars, `.lock`, and our own merge/ingest temp files
-/// (`*.tmp-xt`, `*.zip.tmp*`) that a killed run can leave behind.
+/// (`*.tmp-xt`, `*.tmp-xt-<pid>-<seq>`, `*.zip.tmp*`) that a killed run can
+/// leave behind.
 pub fn is_transient_artifact(name: &str) -> bool {
     if name.ends_with(".temp") || name.ends_with(".outdated") || name == ".lock" {
         return true;
     }
-    if name.ends_with(".tmp-xt") || name.contains(".zip.tmp") {
+    if name.ends_with(".tmp-xt") || name.contains(".tmp-xt-") || name.contains(".zip.tmp") {
         return true;
     }
     if name.ends_with(".xwmc") {
@@ -431,6 +432,7 @@ mod tests {
             "0_0.zip.backup2-xp-3",
             "0_0.sync-conflict-20240705-215039-Q.zip",
             "0_0.zip.tmp-xt",
+            "0_0.xaero.tmp-xt-285168-0",
             "0_0.zip.tmp",
             "0_0.zip.tmp-abc",
         ] {

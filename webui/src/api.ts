@@ -176,6 +176,7 @@ export interface DbMergeReport {
   sources: string[];
   tables: TableMergeReport[];
   applied: boolean;
+  overlap_rule: 'oldest' | 'tallest' | 'base';
 }
 
 export interface MergeReport {
@@ -187,6 +188,7 @@ export interface MergeReport {
   waypoint_files_merged: number;
   dbs: DbMergeReport[];
   suggested_aliases: [string, string][];
+  warnings: string[];
 }
 
 export interface JobStatus {

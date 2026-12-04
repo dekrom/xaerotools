@@ -508,7 +508,13 @@ async fn api_tools_merge(
             .map(String::as_str)
             .collect();
         if !unlisted.is_empty() {
-            return Err(unlisted.join("; "));
+            // An applied run got to its end: the output is there, minus these.
+            let done = if report.applied {
+                format!("merge written to {}, except: ", out.display())
+            } else {
+                String::new()
+            };
+            return Err(done + &unlisted.join("; "));
         }
         serde_json::to_value(&report).map_err(|e| e.to_string())
     });
@@ -1267,8 +1273,9 @@ pub(crate) fn keeps_positions(old: &[WorldEntry], new: &[WorldEntry]) -> bool {
 /// When the new list only adds to the installed one (`keeps_positions`),
 /// every MapId still names the folder it named, so region indexes, tile and
 /// thumbnail caches, stale-imagery stamps and watcher batches in flight all
-/// stay valid: the list is swapped and the new folders are watched, nothing
-/// more. On a 1M-region archive served next to the ingest tree, that is what
+/// stay valid: the list is swapped, the new folders are watched and the
+/// database handles are reopened, nothing more. On a 1M-region archive served
+/// next to the ingest tree, that is what
 /// keeps a friend's first upload into a new layer from costing every viewer a
 /// full re-stat of the archive.
 ///
@@ -1291,7 +1298,12 @@ pub(crate) fn apply_worlds(st: &Arc<AppState>, worlds: Vec<WorldEntry>) {
         keeps.then_some(old)
     };
     match appended_to {
-        Some(old) => live::watch_added(st, &old, &new),
+        Some(old) => {
+            // A handle keeps the table list it opened with, and this rescan
+            // may be what lists the dimension a database just got a table for.
+            st.dbs.lock().unwrap().clear();
+            live::watch_added(st, &old, &new)
+        }
         None => {
             st.indexes.write().unwrap().clear();
             st.dbs.lock().unwrap().clear();

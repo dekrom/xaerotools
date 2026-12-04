@@ -606,7 +606,9 @@ fn copy_world_map_tree(
     opts: &MergeOptions,
     report: &mut MergeReport,
 ) -> Result<(), String> {
-    let label = format!("copying {}", wm.display());
+    // A dry run shows the counter only under `compat`, which reads regions.
+    let verb = if opts.apply { "copying" } else { "reading" };
+    let label = format!("{verb} {}", wm.display());
     let ticker = Ticker::new(opts.progress, &label, None);
     let mut stack = walk_root(wm);
     while let Some((dir, chain)) = stack.pop() {

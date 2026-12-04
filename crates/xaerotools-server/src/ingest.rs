@@ -24,7 +24,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -56,6 +56,10 @@ const RESCAN_COALESCE: Duration = Duration::from_secs(2);
 const STORE_CONCURRENCY: usize = 4;
 /// Write-lock stripes: uploads of different regions merge in parallel.
 const WRITE_STRIPES: usize = 64;
+/// Where this run's temp sequence starts: its start time in unix ms. A later
+/// run starts higher, so its sweep can tell a crashed run's names from its own
+/// even when both had the same pid (always 1 in a container).
+static TMP_BASE: LazyLock<u64> = LazyLock::new(now_ms);
 /// Makes temp names unique per call, on top of the pid.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -172,9 +176,10 @@ pub(crate) fn ingest_roots(ingest_dir: &Path) -> Vec<PathBuf> {
 /// Removes the temp files of uploads that a crash or kill cut short between
 /// write and rename. Their names carry a pid and sequence number no later run
 /// reuses, so nothing else would ever remove them. A name with this process's
-/// pid belongs to an upload in flight and is left alone.
+/// pid and a sequence number of this run belongs to an upload in flight and
+/// is left alone.
 pub(crate) fn sweep_stale_temps(ingest_dir: &Path) {
-    let own = std::process::id();
+    let (own, base) = (std::process::id(), *TMP_BASE);
     let mut removed = 0usize;
     let mut stack = vec![ingest_dir.join("players"), ingest_dir.join("merged")];
     while let Some(dir) = stack.pop() {
@@ -193,7 +198,8 @@ pub(crate) fn sweep_stale_temps(ingest_dir: &Path) {
             if kind.is_dir() {
                 stack.push(e.path());
             } else if kind.is_file()
-                && upload_temp_pid(&e.file_name().to_string_lossy()).is_some_and(|pid| pid != own)
+                && upload_temp(&e.file_name().to_string_lossy())
+                    .is_some_and(|(pid, seq)| pid != own || seq < base)
             {
                 match std::fs::remove_file(e.path()) {
                     Ok(()) => removed += 1,
@@ -207,17 +213,15 @@ pub(crate) fn sweep_stale_temps(ingest_dir: &Path) {
     }
 }
 
-/// The pid in a `write_atomic` temp name, `<name>.tmp-xt-<pid>-<seq>`.
-fn upload_temp_pid(name: &str) -> Option<u32> {
+/// The pid and sequence number in a `write_atomic` temp name,
+/// `<name>.tmp-xt-<pid>-<seq>`.
+fn upload_temp(name: &str) -> Option<(u32, u64)> {
     let (_, tail) = name.rsplit_once(".tmp-xt-")?;
     let (pid, seq) = tail.split_once('-')?;
-    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+    if !pid.bytes().chain(seq.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    pid.parse().ok()
+    Some((pid.parse().ok()?, seq.parse().ok()?))
 }
 
 #[derive(serde::Deserialize)]
@@ -295,7 +299,7 @@ fn write_atomic(
     let tmp = dir.join(format!(
         "{name}.tmp-xt-{}-{}",
         std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        *TMP_BASE + TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let dst = dir.join(name);
     let written = (|| -> std::io::Result<()> {
@@ -1180,14 +1184,11 @@ mod tests {
 
     #[test]
     fn the_temp_sweep_removes_only_upload_temps_of_other_runs() {
-        assert_eq!(upload_temp_pid("5_5.zip.tmp-xt-285168-0"), Some(285168));
-        assert_eq!(
-            upload_temp_pid("5_5.zip.tmp-xt"),
-            None,
-            "the folder merger's"
-        );
-        assert_eq!(upload_temp_pid("5_5.zip.tmp-xt-12-x"), None);
-        assert_eq!(upload_temp_pid("5_5.zip"), None);
+        assert_eq!(upload_temp("5_5.zip.tmp-xt-285168-0"), Some((285168, 0)));
+        assert_eq!(upload_temp("5_5.zip.tmp-xt"), None, "the folder merger's");
+        assert_eq!(upload_temp("5_5.zip.tmp-xt-12-x"), None);
+        assert_eq!(upload_temp("5_5.zip.tmp-xt-12-"), None);
+        assert_eq!(upload_temp("5_5.zip"), None);
 
         let dir = scratch("sweep");
         let layer = dir.join(format!("players/P/{LAYER}"));
@@ -1195,18 +1196,24 @@ mod tests {
         std::fs::create_dir_all(&layer).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let own = std::process::id();
-        let stale = layer.join(format!("1_1.zip.tmp-xt-{}-3", own.wrapping_add(1)));
+        let stale = [
+            layer.join(format!("1_1.zip.tmp-xt-{}-3", own.wrapping_add(1))),
+            // An earlier run that had this pid: its numbers end below ours.
+            layer.join(format!("1_1.zip.tmp-xt-{own}-{}", *TMP_BASE - 1)),
+        ];
         let keep = [
-            layer.join(format!("1_1.zip.tmp-xt-{own}-4")),
+            layer.join(format!("1_1.zip.tmp-xt-{own}-{}", *TMP_BASE + 4)),
             layer.join("1_1.zip"),
             layer.join("2_2.zip.tmp-xt"),
             outside.join(format!("3_3.zip.tmp-xt-{}-1", own.wrapping_add(1))),
         ];
-        for f in keep.iter().chain([&stale]) {
+        for f in keep.iter().chain(&stale) {
             std::fs::write(f, b"x").unwrap();
         }
         sweep_stale_temps(&dir);
-        assert!(!stale.exists());
+        for f in &stale {
+            assert!(!f.exists(), "{}", f.display());
+        }
         for f in &keep {
             assert!(f.exists(), "{}", f.display());
         }
