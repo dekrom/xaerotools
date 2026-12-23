@@ -626,10 +626,13 @@ pub fn collect_vault_batches(worlds: &[WorldEntry]) -> Vec<xaero_db::vault::Vaul
             let Some(dim) = Dimension::from_minimap_folder(dim_folder) else {
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(path) else {
+            // Not `read_to_string`: one byte an old Windows build wrote in the
+            // system's code page would skip the file, and the vault would
+            // file all its waypoints as deleted in game.
+            let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
-            let parsed = parse_waypoints_file(&text);
+            let parsed = parse_waypoints_file(&String::from_utf8_lossy(&bytes));
             batches.push(xaero_db::vault::VaultBatch {
                 world: we.world.id.clone(),
                 dim_key: dim.resource_key(),
@@ -657,14 +660,14 @@ pub fn discover_worlds(roots: &[PathBuf]) -> Vec<WorldEntry> {
     let mut out = Vec::new();
     for root in roots {
         for world in xaero_scan::discover_root(root) {
-            out.push(WorldEntry {
-                root: root.clone(),
-                world,
             // Found for the merge's sake only: waypoints from before the mod
             // had dimension folders, which there is no map to show on.
             if world.world_map_path.is_none() && world.waypoint_files.is_empty() {
                 continue;
             }
+            out.push(WorldEntry {
+                root: root.clone(),
+                world,
             });
         }
     }
@@ -1696,7 +1699,12 @@ async fn api_fs_list(State(st): State<Arc<AppState>>, Query(q): Query<FsListQuer
         .path
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        // Windows sets USERPROFILE, not HOME.
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| PathBuf::from("/"));
     let path = canon(&path);
     let Ok(entries) = std::fs::read_dir(&path) else {
@@ -2616,10 +2624,10 @@ async fn api_waypoints(State(st): State<Arc<AppState>>, AxPath(w): AxPath<usize>
     };
     let mut files = Vec::new();
     for (dim_folder, path) in &we.world.waypoint_files {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let parsed = parse_waypoints_file(&text);
+        let parsed = parse_waypoints_file(&String::from_utf8_lossy(&bytes));
         let dim_key = Dimension::from_minimap_folder(dim_folder).map(|d| d.resource_key());
         files.push(WaypointFileJson {
             dim_folder: dim_folder.clone(),

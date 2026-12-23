@@ -289,6 +289,18 @@ fn waypoints_cmd(args: &[String]) {
         "sync" => {
             if roots.is_empty() {
                 roots = xaero_scan::default_root_candidates();
+                // Folders added in the browser too: a waypoint the sync does
+                // not see is filed as deleted in game.
+                use xaerotools_server::config;
+                let cfg = config::load(&config::default_config_path()).unwrap_or_else(|e| {
+                    eprintln!("config: {e}");
+                    std::process::exit(1);
+                });
+                for r in cfg.roots {
+                    if !roots.contains(&r) {
+                        roots.push(r);
+                    }
+                }
             }
             if roots.is_empty() {
                 eprintln!("no Xaero data found — pass --root <path>");

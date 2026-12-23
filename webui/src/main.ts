@@ -836,7 +836,10 @@ async function toggleAtlas(allowRemote: boolean) {
   }
   if (!atlasData) {
     $('atlas-count').textContent = 'loading…';
-    atlasData = sanitizeAtlas(await loadAtlasStore());
+    // Null, not an empty list, when nothing is stored: that is what asks for
+    // the download below.
+    const stored = await loadAtlasStore();
+    atlasData = stored ? sanitizeAtlas(stored) : null;
   }
   if (!atlasData) {
     if (!allowRemote) {
@@ -2336,6 +2339,13 @@ function setupShare() {
     ?.addEventListener('click', () => refreshShareUi());
 }
 
+/** Joins a name onto a folder path of the machine the server runs on. Windows
+ *  answers with verbatim paths (`\\?\C:\Users`), where `/` does not separate. */
+function joinPath(dir: string, name: string): string {
+  const sep = !dir.startsWith('/') && dir.includes('\\') ? '\\' : '/';
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+
 async function browseTo(path?: string) {
   try {
     const listing = await fsList(path);
@@ -2352,7 +2362,7 @@ async function browseTo(path?: string) {
     for (const d of listing.dirs) {
       const li = document.createElement('li');
       li.textContent = d;
-      li.onclick = () => browseTo(`${listing.path === '/' ? '' : listing.path}/${d}`);
+      li.onclick = () => browseTo(joinPath(listing.path, d));
       ul.appendChild(li);
     }
   } catch (e) {
@@ -3062,7 +3072,7 @@ function setupTools() {
     .map((r) => `<option value="${escapeHtml(r)}"></option>`)
     .join('');
   const dbPaths = state.worlds.flatMap((w) =>
-    w.mapPath ? w.databases.map((d) => `${w.mapPath}/${d}`) : []
+    w.mapPath ? w.databases.map((d) => joinPath(w.mapPath!, d)) : []
   );
   $('dl-dbs').innerHTML = dbPaths
     .map((p) => `<option value="${escapeHtml(p)}"></option>`)
@@ -3231,7 +3241,7 @@ function renderWelcome() {
       for (const d of listing.dirs) {
         const li = document.createElement('li');
         li.textContent = d;
-        li.onclick = () => browse(`${listing.path === '/' ? '' : listing.path}/${d}`);
+        li.onclick = () => browse(joinPath(listing.path, d));
         ul.appendChild(li);
       }
     } catch (e) {

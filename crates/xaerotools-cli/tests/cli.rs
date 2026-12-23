@@ -887,3 +887,37 @@ fn import_anvil_reports_what_it_cannot_read() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Without --root the sync takes the folders added in the browser as well:
+/// what it does not see, it files as deleted in game.
+#[test]
+fn waypoints_sync_reads_the_folders_added_in_the_browser() {
+    let dir = scratch("sync-roots");
+    let root = dir.join("added");
+    let dim = root.join("xaero/minimap/Multiplayer_test/dim%0");
+    std::fs::create_dir_all(&dim).unwrap();
+    std::fs::write(
+        dim.join("mw$default_1.txt"),
+        "waypoint:base:B:1:64:2:0:false:0:gui.xaero_default:false:0:false\n",
+    )
+    .unwrap();
+    let data = dir.join("data/xaerotools");
+    std::fs::create_dir_all(&data).unwrap();
+    let config = serde_json::json!({ "roots": [root], "tokens": [] });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_xaerotools"))
+        .args(["waypoints", "sync"])
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("HOME", &home)
+        .output()
+        .expect("run xaerotools");
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(
+        text.contains("synced 1 live waypoints from 1 worlds"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
