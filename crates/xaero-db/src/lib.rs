@@ -469,10 +469,14 @@ pub fn snapshot_db(src: &Path, dest: &Path) -> Result<(), String> {
         let _ = remove_db_files(dest);
         format!("copy {} -> {}: {e}", src.display(), dest.display())
     })?;
-    // A copy carries the source's mode, and a source on read-only media has
-    // no write bit to carry.
-    let mut perms = std::fs::metadata(dest)
-        .map_err(|e| format!("stat {}: {e}", dest.display()))?
+    make_writable(dest)
+}
+
+/// Gives a fresh copy its write bit back: a copy carries the source's mode,
+/// and a source on read-only media has none to carry.
+pub fn make_writable(copy: &Path) -> Result<(), String> {
+    let mut perms = std::fs::metadata(copy)
+        .map_err(|e| format!("stat {}: {e}", copy.display()))?
         .permissions();
     if perms.readonly() {
         #[cfg(unix)]
@@ -483,8 +487,8 @@ pub fn snapshot_db(src: &Path, dest: &Path) -> Result<(), String> {
         #[cfg(not(unix))]
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
-        std::fs::set_permissions(dest, perms)
-            .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+        std::fs::set_permissions(copy, perms)
+            .map_err(|e| format!("chmod {}: {e}", copy.display()))?;
     }
     Ok(())
 }

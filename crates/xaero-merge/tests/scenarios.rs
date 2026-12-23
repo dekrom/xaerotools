@@ -690,3 +690,299 @@ fn a_link_above_the_world_is_not_followed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `Multiplayer_x.org` and `Multiplayer_X.org` are two folders on Linux and
+/// one on Windows and macOS, where the second copy replaced the first.
+#[test]
+fn worlds_that_differ_only_in_case_are_not_written_over_each_other() {
+    let dir = scratch("case");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let zip = region_zip(0, 70);
+    put(
+        &layer(&a, "Multiplayer_x.org", "mw$default"),
+        "0_0.zip",
+        &zip,
+        NEW,
+    );
+    put(
+        &layer(&b, "Multiplayer_X.org", "mw$default"),
+        "0_0.zip",
+        &zip,
+        OLD,
+    );
+    let run = merge_to_output(&a, &b, &out, &apply());
+    if cfg!(any(windows, target_os = "macos")) {
+        let err = run.unwrap_err();
+        assert!(err.contains("--alias"), "{err}");
+        assert!(!out.exists(), "refused before anything was written");
+    } else {
+        let report = run.unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("--alias"),
+            "{:?}",
+            report.warnings
+        );
+    }
+    // The alias it asks for settles it.
+    let aliased = MergeOptions {
+        aliases: vec![("Multiplayer_x.org".into(), "Multiplayer_X.org".into())],
+        ..apply()
+    };
+    let report = merge_to_output(&a, &b, &dir.join("out2"), &aliased).unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_eq!(only_unit(&report).conflicts, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that cannot be listed holds regions nobody counted: the merge has
+/// to say so, whether the world is copied whole or merged as a pair.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_is_never_left_out_quietly() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("locked-dir");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let zip = region_zip(0, 70);
+    for root in [&a, &b] {
+        put(&layer(root, WORLD, "mw$default"), "0_0.zip", &zip, OLD);
+    }
+    let lone = layer(&a, "Multiplayer_lone", "mw$default");
+    put(&lone, "0_0.zip", &zip, OLD);
+    let nether = a.join("world-map").join(WORLD).join("DIM-1");
+    put(&nether.join("mw$default"), "0_0.zip", &zip, OLD);
+    let lock = |p: &Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    lock(&lone, 0o000);
+    if std::fs::read_dir(&lone).is_ok() {
+        // Root reads whatever it likes: there is nothing to test.
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let whole = merge_to_output(&a, &b, &out, &apply());
+    lock(&lone, 0o755);
+    lock(&nether, 0o000);
+    let paired = merge_to_output(&a, &b, &dir.join("out2"), &apply());
+    lock(&nether, 0o755);
+
+    let errors = whole.unwrap().copy_errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Multiplayer_lone"), "{errors:?}");
+    let err = paired.unwrap_err();
+    assert!(err.contains("DIM-1"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder the scan does not take for a dimension is not merged, but its
+/// regions are not dropped without a word either. The mod's own caches and
+/// backups are, on purpose.
+#[test]
+fn a_folder_that_is_no_known_dimension_is_named() {
+    let dir = scratch("unknown-dim");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let zip = region_zip(0, 70);
+    for root in [&a, &b] {
+        put(&layer(root, WORLD, "mw$default"), "0_0.zip", &zip, OLD);
+    }
+    let world = a.join("world-map").join(WORLD);
+    put(&world.join("DIM7/mw$default"), "0_0.zip", &zip, OLD);
+    put(&world.join("XaeroPlus-db-backups"), "x.db", b"", OLD);
+    let report = merge_to_output(&a, &b, &out, &apply()).unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("DIM7/"),
+        "{:?}",
+        report.warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run without `compat` leaves plain copies of 8.8 regions in OUT, the last
+/// one perhaps cut short. Resumed with `compat`, being there proves nothing.
+#[test]
+fn compat_does_not_trust_what_a_run_without_it_left() {
+    let dir = scratch("resume-compat");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let la = layer(&a, WORLD, "mw$default");
+    put(&la, "-6_1.zip", MAJOR8, OLD);
+    put(&la, "5_5.zip", MAJOR8, OLD);
+    put(
+        &layer(&b, WORLD, "mw$default"),
+        "7_7.zip",
+        &region_zip(0, 70),
+        OLD,
+    );
+    merge_to_output(&a, &b, &out, &apply()).unwrap();
+    let out_layer = layer(&out, WORLD, "mw$default");
+    std::fs::write(out_layer.join("5_5.zip"), &MAJOR8[..1000]).unwrap();
+
+    let resume = MergeOptions {
+        compat: true,
+        resume: true,
+        ..apply()
+    };
+    let report = merge_to_output(&a, &b, &out, &resume).unwrap();
+    assert_eq!(report.transcoded, 2);
+    for name in ["-6_1.zip", "5_5.zip"] {
+        assert_eq!(decode(&out_layer.join(name)).version.major, 7, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waypoints survive a byte that is not UTF-8, and the layout from before
+/// there were dimension folders: files right in the world folder.
+#[test]
+fn waypoint_files_of_old_builds_are_merged_too() {
+    let dir = scratch("old-waypoints");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    for root in [&a, &b] {
+        put(
+            &layer(root, WORLD, "mw$default"),
+            "0_0.zip",
+            &region_zip(0, 70),
+            OLD,
+        );
+    }
+    let line = |name: &[u8]| {
+        let mut l = b"waypoint:".to_vec();
+        l.extend_from_slice(name);
+        l.extend_from_slice(b":W:1:64:2:0:false:0:gui.xaero_default:false:0:false\n");
+        l
+    };
+    let minimap = |root: &Path, world: &str| root.join("minimap").join(world);
+    let file = "mw$default_1.txt";
+    put(
+        &minimap(&a, WORLD).join("dim%0"),
+        file,
+        &line(b"caf\xe9"),
+        NEW,
+    );
+    put(&minimap(&b, WORLD).join("dim%0"), file, &line(b"base"), OLD);
+    put(&minimap(&a, WORLD), "waypoints.txt", &line(b"loose-a"), OLD);
+    put(&minimap(&b, WORLD), "waypoints.txt", &line(b"loose-b"), OLD);
+    put(
+        &minimap(&a, "Multiplayer_old"),
+        "waypoints.txt",
+        &line(b"alone"),
+        OLD,
+    );
+
+    let report = merge_to_output(&a, &b, &out, &apply()).unwrap();
+    assert_eq!(report.waypoint_files_merged, 2);
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+    let dim = read(minimap(&out, WORLD).join("dim%0").join(file));
+    assert!(
+        dim.contains("waypoint:caf") && dim.contains("waypoint:base"),
+        "{dim}"
+    );
+    let loose = read(minimap(&out, WORLD).join("waypoints.txt"));
+    assert!(
+        loose.contains("loose-a") && loose.contains("loose-b"),
+        "{loose}"
+    );
+    let alone = read(minimap(&out, "Multiplayer_old").join("waypoints.txt"));
+    assert!(alone.contains("alone"), "{alone}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Archives get marked read-only. Windows will not date such a copy, and no
+/// system lets a resumed run write into one.
+#[test]
+fn read_only_sources_are_merged_and_resumed() {
+    let dir = scratch("read-only");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let zip = region_zip(0, 70);
+    let ro = put(&layer(&a, WORLD, "mw$default"), "0_0.zip", &zip, OLD);
+    put(&layer(&b, WORLD, "mw$default"), "1_0.zip", &zip, OLD);
+    let set_read_only = |on: bool| {
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(on);
+        std::fs::set_permissions(&ro, perms).unwrap();
+    };
+    set_read_only(true);
+    let first = merge_to_output(&a, &b, &out, &apply());
+    let copy = layer(&out, WORLD, "mw$default").join("0_0.zip");
+    let writable = std::fs::metadata(&copy).is_ok_and(|m| !m.permissions().readonly());
+    // Cut short, as an interrupted run leaves it.
+    let cut = std::fs::write(&copy, &zip[..10]);
+    let resume = MergeOptions {
+        resume: true,
+        ..apply()
+    };
+    let resumed = merge_to_output(&a, &b, &out, &resume);
+    set_read_only(false);
+
+    first.unwrap();
+    assert!(writable, "the copy took over the read-only bit");
+    cut.unwrap();
+    resumed.unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), zip);
+    assert_eq!(mtime_secs(&copy), OLD);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `null/` and `DIM0/` are one dimension, and the game opens one of the two:
+/// every layer of it has to land in the same folder of OUT.
+#[test]
+fn a_dimension_under_two_names_ends_up_in_one_folder() {
+    let dir = scratch("null-dim0");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    let zip = region_zip(0, 70);
+    let world = |root: &Path| root.join("world-map").join(WORLD);
+    let (null, dim0) = (world(&a).join("null"), world(&b).join("DIM0"));
+    put(&null.join("mw$default"), "0_0.zip", &zip, OLD);
+    put(&null.join("mw$default/caves/3"), "0_0.zip", &zip, OLD);
+    put(&null, "dimension_config.txt", b"MWName:mw$a:From A\n", OLD);
+    put(&dim0.join("mw$default"), "1_0.zip", &zip, OLD);
+    put(&dim0, "dimension_config.txt", b"MWName:mw$b:From B\n", NEW);
+
+    merge_to_output(&a, &b, &out, &apply()).unwrap();
+    assert!(!world(&out).join("null").exists());
+    let merged = world(&out).join("DIM0");
+    for region in ["0_0.zip", "1_0.zip", "caves/3/0_0.zip"] {
+        assert!(merged.join("mw$default").join(region).is_file(), "{region}");
+    }
+    let config = std::fs::read_to_string(merged.join("dimension_config.txt")).unwrap();
+    assert_eq!(config, "MWName:mw$b:From B\nMWName:mw$a:From A\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A misspelt world id used to merge nothing and report success.
+#[test]
+fn a_world_id_that_matches_nothing_is_not_ignored() {
+    let dir = scratch("typo");
+    let (a, b, out) = (dir.join("a"), dir.join("b"), dir.join("out"));
+    for root in [&a, &b] {
+        put(
+            &layer(root, WORLD, "mw$default"),
+            "0_0.zip",
+            &region_zip(0, 70),
+            OLD,
+        );
+    }
+    let server = |ids: &[&str]| MergeOptions {
+        servers: ids.iter().map(|s| s.to_string()).collect(),
+        ..apply()
+    };
+    let err = merge_to_output(&a, &b, &out, &server(&[WORLD, "Multiplayer_tset"])).unwrap_err();
+    assert!(
+        err.contains("Multiplayer_tset") && err.contains(WORLD),
+        "{err}"
+    );
+    assert!(!out.exists());
+    let alias = MergeOptions {
+        aliases: vec![("foo".into(), "bar".into())],
+        ..server(&[WORLD])
+    };
+    let report = merge_to_output(&a, &b, &out, &alias).unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("foo=bar"),
+        "{:?}",
+        report.warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

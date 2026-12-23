@@ -660,6 +660,11 @@ pub fn discover_worlds(roots: &[PathBuf]) -> Vec<WorldEntry> {
             out.push(WorldEntry {
                 root: root.clone(),
                 world,
+            // Found for the merge's sake only: waypoints from before the mod
+            // had dimension folders, which there is no map to show on.
+            if world.world_map_path.is_none() && world.waypoint_files.is_empty() {
+                continue;
+            }
             });
         }
     }

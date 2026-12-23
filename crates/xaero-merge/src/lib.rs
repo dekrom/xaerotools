@@ -24,7 +24,9 @@ use rayon::prelude::*;
 use serde::Serialize;
 use xaero_core::naming::{is_cache_dir_name, parse_region_filename, Dimension};
 use xaero_core::waypoints::{format_waypoint_line, parse_waypoints_file};
-use xaero_scan::{discover_root, index_regions, layer_dir, RegionIndex, World};
+use xaero_scan::{
+    discover_root, index_regions, layer_dir, loose_waypoint_files, RegionIndex, World,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Prefer {
@@ -106,8 +108,8 @@ pub struct MergeReport {
     pub warnings: Vec<String>,
     /// Regions re-encoded as 7.8 under `compat` (in a dry run: that would be).
     pub transcoded: usize,
-    /// Files of a world copied whole that could not be read from their
-    /// source, one line each. They are missing from OUT.
+    /// Files and folders that could not be read from their source and are
+    /// covered by no unit, one line each. They are missing from OUT.
     pub copy_errors: Vec<String>,
     /// Databases that could not be merged, one line each. OUT holds one
     /// side's copy of them, unmerged.
@@ -185,6 +187,29 @@ pub fn merge_to_output(
         return Err(format!("no Xaero worlds found under {}", b_root.display()));
     }
 
+    // A misspelt id would otherwise leave that world out, or merge nothing at
+    // all, and still call it a success.
+    let ids = |worlds: &[World]| worlds.iter().map(|w| w.id.clone()).collect::<BTreeSet<_>>();
+    let (ids_a, ids_b) = (ids(&worlds_a), ids(&worlds_b));
+    if let Some(s) = opts
+        .servers
+        .iter()
+        .find(|s| !ids_a.contains(*s) && !ids_b.contains(*s))
+    {
+        let known: Vec<&str> = ids_a.union(&ids_b).map(String::as_str).collect();
+        return Err(format!(
+            "no world is called {s:?} — these are: {}",
+            known.join(", ")
+        ));
+    }
+    for (x, y) in &opts.aliases {
+        if !(ids_a.contains(x) && ids_b.contains(y) || ids_a.contains(y) && ids_b.contains(x)) {
+            report.warnings.push(format!(
+                "alias {x}={y} pairs nothing: one side has to have a world called {x} and the other one called {y}"
+            ));
+        }
+    }
+
     let keep = |id: &str| opts.servers.is_empty() || opts.servers.iter().any(|s| s == id);
 
     // ---- pair worlds -------------------------------------------------------
@@ -256,6 +281,36 @@ pub fn merge_to_output(
         if keep(&wb.id) && !used_b.contains(&i) {
             report.only_worlds.push(format!("{} (B only)", wb.id));
         }
+    }
+
+    // Two output worlds whose names differ only in case are one folder on
+    // Windows and macOS, where the second would be written over the first.
+    let mut out_ids: BTreeMap<String, &str> = BTreeMap::new();
+    let only_a = worlds_a.iter().enumerate();
+    let only_b = worlds_b.iter().enumerate();
+    let copied_whole = only_a
+        .filter(|(i, _)| !paired_a.contains(i))
+        .chain(only_b.filter(|(i, _)| !used_b.contains(i)))
+        .map(|(_, w)| w)
+        .filter(|w| keep(&w.id));
+    for w in pairs.iter().map(|(_, b)| *b).chain(copied_whole) {
+        let Some(other) = out_ids.insert(w.id.to_lowercase(), &w.id) else {
+            continue;
+        };
+        let clash = format!(
+            "worlds {other} and {} differ only in upper and lower case, which is one folder on Windows and macOS",
+            w.id
+        );
+        if cfg!(any(windows, target_os = "macos")) {
+            return Err(format!(
+                "{clash} — merge them with --alias \"{other}={}\", or merge one at a time with --server",
+                w.id
+            ));
+        }
+        report.warnings.push(format!(
+            "{clash} — do not copy OUT there as it is; --alias \"{other}={}\" merges them",
+            w.id
+        ));
     }
 
     // ---- unpaired worlds: wholesale copy -----------------------------------
@@ -332,9 +387,27 @@ fn copy_preserving_mtime(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    std::fs::copy(from, to)
-        .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
-    carry_mtime(from, to)
+    let tmp = tmp_sibling(to);
+    let copied = std::fs::copy(from, &tmp)
+        .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))
+        // Before the stamp: Windows will not date a read-only file.
+        .and_then(|_| xaero_db::make_writable(&tmp))
+        .and_then(|_| carry_mtime(from, &tmp))
+        .and_then(|_| {
+            std::fs::rename(&tmp, to).map_err(|e| format!("write {}: {e}", to.display()))
+        });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied
+}
+
+/// Where a file is written before it is renamed to `path`. The name is one
+/// every scan skips (`is_transient_artifact`).
+fn tmp_sibling(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp-xt");
+    PathBuf::from(tmp)
 }
 
 /// Stamps `to` with the mtime of `from`. mtime is the merge's only recency
@@ -387,9 +460,7 @@ fn set_mtime_ms(path: &Path, ms: u64) -> Result<(), String> {
 /// its final mtime, even across a power cut — which is what `resume` relies
 /// on when it trusts an output for being there.
 fn write_atomic(path: &Path, bytes: &[u8], mtime_ms: u64) -> Result<(), String> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp-xt");
-    let tmp = PathBuf::from(tmp);
+    let tmp = tmp_sibling(path);
     let written = std::fs::File::create(&tmp)
         .and_then(|mut f| {
             use std::io::Write;
@@ -546,9 +617,14 @@ fn place_region(
         return verbatim();
     };
     let out_path = out_dir.join(format!("{rx}_{rz}.zip"));
-    // Written through a temp file and renamed, so on a resumed run one that
-    // is present is whole.
-    if !(opts.resume && out_path.exists()) {
+    // The run being resumed may not have had `compat`, and then left a plain
+    // copy here: the 8.x original, or part of it.
+    let ours = || {
+        std::fs::read(&out_path).is_ok_and(|b| {
+            xaero_core::peek_region_version(&b).is_ok_and(|v| v.major <= xaero_core::WRITE_MAJOR)
+        })
+    };
+    if !(opts.resume && ours()) {
         let mtime = std::fs::metadata(from)
             .and_then(|md| md.modified())
             .map_err(|e| format!("mtime of {}: {e}", from.display()))?
@@ -612,8 +688,14 @@ fn copy_world_map_tree(
     let ticker = Ticker::new(opts.progress, &label, None);
     let mut stack = walk_root(wm);
     while let Some((dir, chain)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                report
+                    .copy_errors
+                    .push(format!("folder {}: {e}", dir.display()));
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -696,8 +778,14 @@ fn copy_minimap_tree(
 ) -> Result<(), String> {
     let mut stack = walk_root(mm);
     while let Some((dir, chain)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                report
+                    .copy_errors
+                    .push(format!("folder {}: {e}", dir.display()));
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -757,9 +845,19 @@ fn merge_world_pair(
     }
 
     // Minimap waypoints: union per dim%/file.
+    // Files of the layout before dimension folders sit in the world folder
+    // itself, and are unioned there: the mod still loads them.
+    let files_of = |w: &World| -> Vec<(String, PathBuf)> {
+        let loose = w.minimap_path.as_deref().map(loose_waypoint_files);
+        let loose = loose.unwrap_or_default().into_iter();
+        let mut files = w.waypoint_files.clone();
+        files.extend(loose.map(|p| (String::new(), p)));
+        files
+    };
+    let (files_a, files_b) = (files_of(wa), files_of(wb));
     let mut wp_keys: BTreeSet<(String, String)> = BTreeSet::new();
-    for w in [wa, wb] {
-        for (dim, path) in &w.waypoint_files {
+    for files in [&files_a, &files_b] {
+        for (dim, path) in files {
             wp_keys.insert((
                 dim.clone(),
                 path.file_name().unwrap().to_string_lossy().to_string(),
@@ -767,15 +865,15 @@ fn merge_world_pair(
         }
     }
     for (dim, file) in &wp_keys {
-        let find = |w: &World| {
-            w.waypoint_files
+        let find = |files: &[(String, PathBuf)]| {
+            files
                 .iter()
                 .find(|(d, p)| d == dim && p.file_name().unwrap().to_string_lossy() == *file)
                 .map(|(_, p)| p.clone())
         };
-        let pa = find(wa);
-        let pb = find(wb);
-        let merged = merge_waypoint_files(pa.as_deref(), pb.as_deref())?;
+        let pa = find(&files_a);
+        let pb = find(&files_b);
+        let merged = merge_waypoint_files(pa.as_deref(), pb.as_deref(), report)?;
         if let Some(text) = merged {
             report.waypoint_files_merged += 1;
             if opts.apply {
@@ -826,6 +924,10 @@ fn merge_world_map_pair(
     opts: &MergeOptions,
     report: &mut MergeReport,
 ) -> Result<(), String> {
+    for (world, dir, side) in [(wa, wma, "A"), (wb, wmb, "B")] {
+        check_world_folders(world, dir, side, report)?;
+    }
+
     // Canonical dimension key: resource key when parseable, else raw folder.
     let dim_key = |folder: &str| {
         Dimension::from_worldmap_folder(folder)
@@ -874,6 +976,16 @@ fn merge_world_map_pair(
         }
     }
 
+    // One output folder per dimension — B's name for it, else A's. Picked per
+    // layer, a cave layer only A has would land in `null/` beside a surface in
+    // `DIM0/`, and the game reads just one of the two.
+    let mut out_folder: BTreeMap<String, &str> = BTreeMap::new();
+    for dim in wb.dims.iter().chain(&wa.dims) {
+        out_folder
+            .entry(dim_key(&dim.folder))
+            .or_insert(&dim.folder);
+    }
+
     // Multiworld ids that hold regions, per dimension and side.
     let mut mw_in_use: BTreeMap<&str, [BTreeSet<&str>; 2]> = BTreeMap::new();
     for ((key_dim, _, _), unit) in &units {
@@ -900,8 +1012,7 @@ fn merge_world_map_pair(
                 mw_in_use.entry(key_dim.as_str()).or_default()[side].insert(unit.mw.as_str());
             }
         }
-        // Output folder name: prefer B's original name, else A's.
-        let out_dim_folder = unit.dim_b.clone().or(unit.dim_a.clone()).unwrap();
+        let out_dim_folder = out_folder[key_dim].to_string();
         let out_dir = layer_dir(out_world, &out_dim_folder, &unit.mw, unit.cave);
 
         let mut ur = UnitReport {
@@ -992,30 +1103,14 @@ fn merge_world_map_pair(
         std::fs::create_dir_all(out_world).map_err(|e| e.to_string())?;
     }
     // dimension_config.txt: union MWName lines, newer file wins for scalars.
-    let mut dims_all: BTreeSet<String> = BTreeSet::new();
-    for w in [wa, wb] {
-        for d in &w.dims {
-            dims_all.insert(d.folder.clone());
-        }
-    }
-    for dim_folder in &dims_all {
-        let ca = wma.join(dim_folder).join("dimension_config.txt");
-        let cb = wmb.join(dim_folder).join("dimension_config.txt");
-        // Match A's config under B's folder-name conventions (null vs DIM0).
-        let ca = if ca.is_file() {
-            ca
-        } else {
-            let alt = match dim_folder.as_str() {
-                "null" => Some("DIM0"),
-                "DIM0" => Some("null"),
-                _ => None,
-            };
-            match alt {
-                Some(alt) => wma.join(alt).join("dimension_config.txt"),
-                None => ca,
+    for (key, dim_folder) in &out_folder {
+        let mut configs: Vec<PathBuf> = Vec::new();
+        for (w, dir) in [(wa, wma), (wb, wmb)] {
+            for d in w.dims.iter().filter(|d| dim_key(&d.folder) == *key) {
+                configs.push(dir.join(&d.folder).join("dimension_config.txt"));
             }
-        };
-        let merged = merge_dimension_config(&ca, &cb);
+        }
+        let merged = merge_dimension_config(&configs, report);
         if let Some(text) = merged {
             report.aux_copied += 1;
             if opts.apply {
@@ -1080,6 +1175,44 @@ fn merge_world_map_pair(
     }
     if opts.progress && !db_names.is_empty() {
         eprint!("\r{:78}\r", "");
+    }
+    Ok(())
+}
+
+/// Looks for map folders of a paired world that the scan left out. It skips
+/// what it cannot list, and a merge planned without a folder drops its regions
+/// without a word: one that cannot be read stops the run, as an unreadable
+/// layer does, and one it does not know as a dimension is named.
+fn check_world_folders(
+    world: &World,
+    dir: &Path,
+    side: &str,
+    report: &mut MergeReport,
+) -> Result<(), String> {
+    let list = |p: &Path| std::fs::read_dir(p).map_err(|e| format!("folder {}: {e}", p.display()));
+    for entry in list(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| is_dir_entry(ft, &path)) {
+            continue;
+        }
+        if let Some(dim) = world.dims.iter().find(|d| d.folder == name) {
+            list(&path)?;
+            for mw in &dim.multiworlds {
+                let caves = path.join(&mw.id).join("caves");
+                if caves.is_dir() {
+                    list(&caves)?;
+                }
+            }
+        } else if !is_cache_dir_name(&name)
+            && name != xaero_core::naming::DB_BACKUP_DIR
+            && xaero_core::naming::parse_backup_dir_name(&name).is_none()
+        {
+            report.warnings.push(format!(
+                "{} ({side}): folder {name}/ is not a dimension known here and was left out of OUT — copy it over by hand if it is one",
+                world.id
+            ));
+        }
     }
     Ok(())
 }
@@ -1286,57 +1419,61 @@ fn merge_one_conflict(
     }
 }
 
-fn merge_dimension_config(a: &Path, b: &Path) -> Option<String> {
-    let ta = std::fs::read_to_string(a).ok();
-    let tb = std::fs::read_to_string(b).ok();
-    match (ta, tb) {
-        (None, None) => None,
-        (Some(t), None) | (None, Some(t)) => Some(t),
-        (Some(ta), Some(tb)) => {
-            // Newer file provides the scalar lines; MWName lines are unioned.
-            let (newer, older) = if mtime_of(a) >= mtime_of(b) {
-                (&ta, &tb)
-            } else {
-                (&tb, &ta)
-            };
-            let mut lines: Vec<String> = Vec::new();
-            let mut mw_seen: BTreeSet<String> = BTreeSet::new();
-            for line in newer.lines() {
-                lines.push(line.to_string());
-                if let Some(rest) = line.strip_prefix("MWName:") {
-                    if let Some((mw, _)) = rest.split_once(':') {
-                        mw_seen.insert(mw.to_string());
-                    }
-                }
-            }
-            let mut extra: Vec<String> = Vec::new();
-            for line in older.lines() {
-                if let Some(rest) = line.strip_prefix("MWName:") {
-                    if let Some((mw, _)) = rest.split_once(':') {
-                        if !mw_seen.contains(mw) {
-                            extra.push(line.to_string());
-                        }
-                    }
-                }
-            }
-            // Insert extra MWName lines after the last existing one (or at top).
-            let insert_at = lines
-                .iter()
-                .rposition(|l| l.starts_with("MWName:"))
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            for (off, line) in extra.into_iter().enumerate() {
-                lines.insert(insert_at + off, line);
-            }
-            Some(lines.join("\n") + "\n")
+/// The text of a file the merge unions, or None when there is none to read. A
+/// byte that is not UTF-8 (an old Windows build wrote the system's own code
+/// page) costs that one character, not the file; a file that will not read is
+/// reported as missing from OUT.
+fn read_text(path: &Path, report: &mut MergeReport) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            report
+                .copy_errors
+                .push(format!("read {}: {e}", path.display()));
+            None
         }
     }
 }
 
-fn merge_waypoint_files(a: Option<&Path>, b: Option<&Path>) -> Result<Option<String>, String> {
-    let read =
-        |p: Option<&Path>| -> Option<String> { p.and_then(|p| std::fs::read_to_string(p).ok()) };
-    let (ta, tb) = (read(a), read(b));
+/// Every `dimension_config.txt` of one dimension as one: the newest provides
+/// the scalar lines, and the MWName lines are unioned.
+fn merge_dimension_config(files: &[PathBuf], report: &mut MergeReport) -> Option<String> {
+    let mut texts: Vec<(u64, String)> = files
+        .iter()
+        .filter_map(|p| Some((mtime_of(p), read_text(p, report)?)))
+        .collect();
+    texts.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    if texts.len() < 2 {
+        return texts.pop().map(|(_, text)| text);
+    }
+    let mw_of = |line: &str| -> Option<String> {
+        let (mw, _) = line.strip_prefix("MWName:")?.split_once(':')?;
+        Some(mw.to_string())
+    };
+    let mut lines: Vec<String> = texts[0].1.lines().map(String::from).collect();
+    let mut mw_seen: BTreeSet<String> = lines.iter().filter_map(|l| mw_of(l)).collect();
+    // Extra MWName lines go after the last existing one (or at the top).
+    let mut insert_at = lines
+        .iter()
+        .rposition(|l| l.starts_with("MWName:"))
+        .map_or(0, |i| i + 1);
+    for line in texts[1..].iter().flat_map(|(_, text)| text.lines()) {
+        if mw_of(line).is_some_and(|mw| mw_seen.insert(mw)) {
+            lines.insert(insert_at, line.to_string());
+            insert_at += 1;
+        }
+    }
+    Some(lines.join("\n") + "\n")
+}
+
+fn merge_waypoint_files(
+    a: Option<&Path>,
+    b: Option<&Path>,
+    report: &mut MergeReport,
+) -> Result<Option<String>, String> {
+    let ta = a.and_then(|p| read_text(p, report));
+    let tb = b.and_then(|p| read_text(p, report));
     let (ta, tb) = match (ta, tb) {
         (None, None) => return Ok(None),
         (Some(t), None) => return Ok(Some(t)),

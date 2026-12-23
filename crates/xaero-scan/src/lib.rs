@@ -173,7 +173,7 @@ fn append_minimap_only_worlds(mm_root: &Path, worlds: &mut Vec<World>) {
             continue;
         }
         let waypoint_files = collect_waypoint_files(&e.path());
-        if waypoint_files.is_empty() {
+        if waypoint_files.is_empty() && loose_waypoint_files(&e.path()).is_empty() {
             continue;
         }
         worlds.push(World {
@@ -192,7 +192,8 @@ fn append_minimap_only_worlds(mm_root: &Path, worlds: &mut Vec<World>) {
 /// a dimension folder, any `<mwId>_<name>.txt` (or the legacy `waypoints.txt`)
 /// inside it is a waypoint file. The pre-dimension-folder layout — the same
 /// files sitting directly in the world folder — is reachable through
-/// [`scan_waypoint_files`], which does not have to name a dimension for them.
+/// [`loose_waypoint_files`] and [`scan_waypoint_files`], which do not have to
+/// name a dimension for them.
 fn collect_waypoint_files(mm_world_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(mm_world_dir) else {
@@ -216,6 +217,22 @@ fn collect_waypoint_files(mm_world_dir: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
+    out.sort();
+    out
+}
+
+/// The waypoint files sitting directly in a minimap world folder, as the mod
+/// wrote them before it had dimension folders. It still loads them.
+pub fn loose_waypoint_files(mm_world_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(mm_world_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| !entry_is_dir(e))
+        .filter(|e| parse_waypoint_filename(&e.file_name().to_string_lossy()).is_some())
+        .map(|e| e.path())
+        .collect();
     out.sort();
     out
 }
