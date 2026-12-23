@@ -60,13 +60,14 @@ pub fn merge_regions(primary: &DecodedRegion, secondary: &DecodedRegion) -> Deco
 /// The tiles of `current` that `previous` does not hold with the same
 /// content, as a region over `current`'s palettes (ready to be a
 /// `merge_regions` source). Palette indices are region-local, so a reference
-/// is compared through the raw bytes of the entry it points at, and the
+/// is compared through the entry it points at — a block state whatever order
+/// its keys are in, which changed with Minecraft 26.3 — and the
 /// first-appearance bits are ignored: they only record where an entry
 /// happened to be spelled out. A reference past the end of its palette cannot
 /// be vouched for and counts as a change.
 pub fn changed_tiles(previous: &DecodedRegion, current: &DecodedRegion) -> DecodedRegion {
-    let mut states: HashMap<&[u8], u32> = HashMap::new();
-    let mut biomes: HashMap<&[u8], u32> = HashMap::new();
+    let mut states: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut biomes: HashMap<Vec<u8>, u32> = HashMap::new();
     let prev_ids = PaletteIds::new(&previous.palettes, &mut states, &mut biomes);
     let cur_ids = PaletteIds::new(&current.palettes, &mut states, &mut biomes);
 
@@ -105,26 +106,31 @@ pub fn changed_tiles(previous: &DecodedRegion, current: &DecodedRegion) -> Decod
     }
 }
 
-/// Each palette entry's id in a byte-keyed table shared by the two regions
-/// being compared: equal ids mean byte-equal entries.
+/// Each palette entry's id in a table shared by the two regions being
+/// compared: equal ids mean equal entries.
 struct PaletteIds {
     states: Vec<u32>,
     biomes: Vec<u32>,
 }
 
 impl PaletteIds {
-    fn new<'a>(
-        pal: &'a Palettes,
-        states: &mut HashMap<&'a [u8], u32>,
-        biomes: &mut HashMap<&'a [u8], u32>,
+    fn new(
+        pal: &Palettes,
+        states: &mut HashMap<Vec<u8>, u32>,
+        biomes: &mut HashMap<Vec<u8>, u32>,
     ) -> Self {
-        fn intern<'a>(table: &mut HashMap<&'a [u8], u32>, raw: &'a [u8]) -> u32 {
+        fn intern(table: &mut HashMap<Vec<u8>, u32>, entry: Vec<u8>) -> u32 {
             let next = table.len() as u32;
-            *table.entry(raw).or_insert(next)
+            *table.entry(entry).or_insert(next)
         }
+        let order_free = crate::codec::nbt::order_free;
         PaletteIds {
-            states: pal.states.iter().map(|s| intern(states, s)).collect(),
-            biomes: pal.biomes.iter().map(|b| intern(biomes, b)).collect(),
+            states: (pal.states.iter())
+                .map(|s| intern(states, order_free(s)))
+                .collect(),
+            biomes: (pal.biomes.iter())
+                .map(|b| intern(biomes, b.clone()))
+                .collect(),
         }
     }
 }
@@ -296,6 +302,56 @@ mod tests {
             truncated: false,
             trailing: 0,
         }
+    }
+
+    /// `{Name: <name>, Properties: {<props>}}`, the root entries in the order
+    /// older games write them or in the one an 8.8 save is read in.
+    fn state(name: &str, props: &[(&str, &str)], name_first: bool) -> Vec<u8> {
+        fn text(out: &mut Vec<u8>, s: &str) {
+            out.extend((s.len() as u16).to_be_bytes());
+            out.extend(s.as_bytes());
+        }
+        let mut n = vec![0x08];
+        text(&mut n, "Name");
+        text(&mut n, name);
+        let mut p = vec![0x0A];
+        text(&mut p, "Properties");
+        for (k, v) in props {
+            p.push(0x08);
+            text(&mut p, k);
+            text(&mut p, v);
+        }
+        p.push(0x00);
+        let (first, second) = if name_first { (n, p) } else { (p, n) };
+        [&[0x0A, 0, 0][..], &first, &second, &[0]].concat()
+    }
+
+    /// A friend's game moves to 26.3 and saves the map it always had: no tile
+    /// of it changed, however the block states are spelled now.
+    #[test]
+    fn a_state_with_its_keys_in_another_order_is_no_change() {
+        let with = |raw: Vec<u8>| {
+            let mut r = tiny_region(0x00, 0, 64, "minecraft:plains");
+            r.palettes.states[0] = raw;
+            r
+        };
+        let snow = |layers, name_first| state("minecraft:snow", &[("layers", layers)], name_first);
+        let before = with(snow("1", false));
+        assert!(
+            changed_tiles(&before, &with(snow("1", true)))
+                .region
+                .chunks
+                .is_empty()
+        );
+        let deeper = changed_tiles(&before, &with(snow("2", true)));
+        assert_eq!(deeper.region.chunks.len(), 1, "a real change still counts");
+        // Not NBT at all: compared as it stands.
+        assert!(
+            changed_tiles(&with(vec![9, 9]), &with(vec![9, 9]))
+                .region
+                .chunks
+                .is_empty()
+        );
     }
 
     #[test]

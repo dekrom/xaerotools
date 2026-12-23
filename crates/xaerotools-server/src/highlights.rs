@@ -299,7 +299,9 @@ fn store_rows(
 fn db_known(st: &AppState, q: &HighlightQuery) -> bool {
     let root = crate::canon(&st.ingest_dir.join("merged"));
     st.worlds.read().unwrap().iter().any(|we| {
-        we.root == root && we.world.id == q.world && we.world.databases.iter().any(|d| d == &q.db)
+        we.root == root
+            && crate::ingest::same_world_folder(&we.world.id, &q.world)
+            && we.world.databases.iter().any(|d| d == &q.db)
     })
 }
 
@@ -309,7 +311,7 @@ fn dim_known(st: &AppState, q: &HighlightQuery) -> bool {
     let root = crate::canon(&st.ingest_dir.join("merged"));
     st.worlds.read().unwrap().iter().any(|we| {
         we.root == root
-            && we.world.id == q.world
+            && crate::ingest::same_world_folder(&we.world.id, &q.world)
             && we.world.dims.iter().any(|d| {
                 d.dimension
                     .as_ref()

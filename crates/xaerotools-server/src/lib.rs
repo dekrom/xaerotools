@@ -2999,10 +2999,25 @@ fn build_index(st: &AppState, map: &MapId) -> Result<IndexHandle, String> {
             .map(|(_, rx, rz, _)| (*rx, *rz))
             .collect()
     };
-    if !replay.is_empty() {
-        let mut fixed = (*index).clone();
-        for (rx, rz) in replay {
-            match live::stat_region(&dir, rx, rz) {
+    if replay.is_empty() {
+        return Ok((index, gen, buckets));
+    }
+    Ok(replay_changes(st, map, index, gen, &replay))
+}
+
+/// Brings the just-installed index `base` up to date with the regions in
+/// `replay`, which changed while it was being listed.
+fn replay_changes(
+    st: &AppState,
+    map: &MapId,
+    mut base: Arc<RegionIndex>,
+    gen: u64,
+    replay: &[(i32, i32)],
+) -> IndexHandle {
+    loop {
+        let mut fixed = (*base).clone();
+        for &(rx, rz) in replay {
+            match live::stat_region(&base.dir, rx, rz) {
                 Some(meta) => {
                     fixed.entries.insert((rx, rz), meta);
                 }
@@ -3012,18 +3027,23 @@ fn build_index(st: &AppState, map: &MapId) -> Result<IndexHandle, String> {
             }
         }
         let fixed = Arc::new(fixed);
-        let fixed_buckets = Arc::new(build_buckets(&fixed));
-        if let Some(cache) = st.indexes.write().unwrap().get_mut(map) {
-            // After a rescan cleared it, the id may hold another folder's
-            // index by now.
-            if cache.index.dir == dir {
-                cache.index = fixed.clone();
-                cache.buckets = fixed_buckets.clone();
-            }
+        let buckets = Arc::new(build_buckets(&fixed));
+        let mut indexes = st.indexes.write().unwrap();
+        // After a rescan cleared it, the id may hold another folder's index
+        // by now, or none.
+        let Some(cache) = indexes.get_mut(map).filter(|c| c.index.dir == base.dir) else {
+            return (fixed, gen, buckets);
+        };
+        // A live batch put changes of its own in meanwhile. Written over,
+        // they would be missing until those regions change again.
+        if !Arc::ptr_eq(&cache.index, &base) {
+            base = cache.index.clone();
+            continue;
         }
-        return Ok((fixed, gen, fixed_buckets));
+        cache.index = fixed.clone();
+        cache.buckets = buckets.clone();
+        return (fixed, gen, buckets);
     }
-    Ok((index, gen, buckets))
 }
 
 fn tile_blocking(
@@ -4053,7 +4073,8 @@ async fn api_diagnostics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 /// by downscaling these instead of decoding regions again. The key carries the
 /// region's mtime, so an unrelated edit elsewhere in the map cannot evict it.
 /// A decode also derives the 8px mip and persists both to the pyramid store,
-/// so each on-disk region version costs at most one decode, ever.
+/// so each on-disk region version costs at most one decode, ever. One that
+/// does not decode is tried once per run.
 fn region_thumb(
     st: &AppState,
     index: &RegionIndex,
@@ -4086,19 +4107,21 @@ fn region_thumb(
             }
         }
     }
-    let (thumb, mip) = match render_region_checked(st, index, rx, rz, opts) {
+    let (thumb, mip, decoded) = match render_region_checked(st, index, rx, rz, opts) {
         Ok(rgba) => {
             let thumb = Arc::new(downscale_box_from(&rgba, TILE, THUMB));
             let mip = Arc::new(downscale_box_from(&thumb, THUMB, MIP));
-            (thumb, mip)
+            (thumb, mip, true)
         }
         Err(RegionMiss::Gone) => return None,
         // A hole, remembered under this on-disk version like any other
-        // thumbnail: the file is read once per version instead of on every
-        // warm round, and the tile stops counting it as cold.
+        // thumbnail: the file is not read again on every warm round, and the
+        // tile stops counting it as cold. In memory only — the next version
+        // may well read the file, and must not find the hole in the store.
         Err(RegionMiss::Undecodable) => (
             Arc::new(vec![0u8; THUMB * THUMB * 4]),
             Arc::new(vec![0u8; MIP * MIP * 4]),
+            false,
         ),
     };
     st.thumbs.lock().unwrap().put(
@@ -4110,7 +4133,7 @@ fn region_thumb(
         .lock()
         .unwrap()
         .put(key, mip.clone(), mip.len() + THUMB_ENTRY_OVERHEAD);
-    if let Some(store) = &st.pyramid {
+    if let Some(store) = st.pyramid.as_ref().filter(|_| decoded) {
         store.put(pyramid::ThumbRow {
             dir: store_dir(index, map),
             rx,
@@ -4620,6 +4643,38 @@ mod tests {
             .lock()
             .unwrap()
             .insert((map.clone(), -4, 0, 0), 7);
+    }
+
+    /// Changes that land while a large folder is being listed are replayed
+    /// onto its index, and a live batch may apply others at the same moment.
+    /// Whichever finishes last must not undo the other.
+    #[test]
+    fn a_replay_keeps_what_a_live_batch_applied_meanwhile() {
+        let dir = scratch("replay");
+        let map_dir = dir.join("world-map/Multiplayer_a/null/mw$default");
+        mkdirs(&map_dir);
+        for name in ["0_0.zip", "1_0.zip", "2_0.zip"] {
+            std::fs::write(map_dir.join(name), b"x").unwrap();
+        }
+        let st = test_state(std::slice::from_ref(&dir), &dir);
+        let map = surface(0);
+        warm(&st, &map);
+        // The listing saw only the first region; the batch has added the
+        // second, and the third is the one to replay.
+        let listed = |names: &[(i32, i32)]| {
+            let mut index = index_regions(&map_dir).unwrap();
+            index.entries.retain(|at, _| names.contains(at));
+            Arc::new(index)
+        };
+        let base = listed(&[(0, 0)]);
+        st.indexes.write().unwrap().get_mut(&map).unwrap().index = listed(&[(0, 0), (1, 0)]);
+        let (index, _, buckets) = replay_changes(&st, &map, base, 1, &[(2, 0)]);
+        assert_eq!(index.entries.len(), 3);
+        assert_eq!(buckets.values().map(|v| v.len()).sum::<usize>(), 3);
+        let indexes = st.indexes.read().unwrap();
+        assert!(Arc::ptr_eq(&indexes.get(&map).unwrap().index, &index));
+        drop(indexes);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn cached(st: &AppState, map: &MapId) -> bool {

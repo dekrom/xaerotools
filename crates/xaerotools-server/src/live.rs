@@ -452,6 +452,7 @@ fn apply_region_changes(
         let fresh_index = built.elapsed() < FRESH_INDEX;
         let mut new_index: Option<xaero_scan::RegionIndex> = None;
         let mut applied = Vec::new();
+        let mut changed: Vec<((i32, i32), Option<RegionMeta>)> = Vec::new();
         // Coordinates new to the index: the overzoom compose finds regions
         // through the spatial buckets, so these must be inserted there too or
         // fresh terrain never shows up in zoomed-out tiles.
@@ -465,6 +466,7 @@ fn apply_region_changes(
                 }
                 continue;
             }
+            changed.push(((rx, rz), fresh));
             let ni = new_index.get_or_insert_with(|| (*idx).clone());
             match fresh {
                 Some(meta) => {
@@ -489,7 +491,19 @@ fn apply_region_changes(
                 return Vec::new();
             }
             if let Some(cache) = guard.get_mut(&map) {
-                cache.index = Arc::new(ni);
+                if Arc::ptr_eq(&cache.index, &idx) {
+                    cache.index = Arc::new(ni);
+                } else {
+                    // `replay_changes` finished a new index in the meantime:
+                    // it holds changes that `ni` lacks.
+                    let index = Arc::make_mut(&mut cache.index);
+                    for (at, meta) in changed {
+                        match meta {
+                            Some(meta) => index.entries.insert(at, meta),
+                            None => index.entries.remove(&at),
+                        };
+                    }
+                }
                 if !added.is_empty() {
                     let mut buckets = (*cache.buckets).clone();
                     for (rx, rz) in added {

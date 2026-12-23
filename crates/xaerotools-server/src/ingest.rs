@@ -629,10 +629,14 @@ pub(crate) fn store_upload(
         }
     };
     // The backup goes last: the next upload's changes are measured against
-    // it, so it must not run ahead of a merge that failed.
+    // it, so it must not run ahead of a merge that failed. Nor may an old copy
+    // of the map take its place (a second instance's, or an old folder synced
+    // under an alias): measured against that, the player's next save would
+    // count as changed in every tile, and win over everyone.
     let backup = match &previous {
         Some((path, prev))
-            if prev.as_slice() == bytes && crate::config::mtime_ms(path) == mtime_ms =>
+            if crate::config::mtime_ms(path) > mtime_ms
+                || prev.as_slice() == bytes && crate::config::mtime_ms(path) == mtime_ms =>
         {
             false
         }
@@ -661,6 +665,17 @@ fn preview_canvas(q: &RegionQuery) -> Option<String> {
     replaces.then(|| dim.resource_key())
 }
 
+/// Whether two world names are one folder on the disk of this system. Where
+/// they are, a friend's other spelling of a world must count as known, or
+/// every upload of it triggers a rescan that finds nothing new.
+pub(crate) fn same_world_folder(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 /// True when both ingest roots already carry this (world, dim, mw, cave) — the
 /// watcher covers the layer dirs, so no rescan is needed for this upload.
 fn layer_known(worlds: &[WorldEntry], st: &AppState, player: &str, q: &RegionQuery) -> bool {
@@ -672,7 +687,7 @@ fn layer_known(worlds: &[WorldEntry], st: &AppState, player: &str, q: &RegionQue
         let root = crate::canon(root);
         worlds.iter().any(|we| {
             we.root == root
-                && we.world.id == q.world
+                && same_world_folder(&we.world.id, &q.world)
                 && we.world.dims.iter().any(|d| {
                     d.folder == q.dim
                         && d.multiworlds.iter().any(|m| {
@@ -1042,6 +1057,31 @@ mod tests {
         // An old copy of her map re-sent later must not undo her newer tile.
         store_upload(&dir, &lock, "Alice", &req, &region(&[(1, 10)]), T1).unwrap();
         assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20), (2, 30), (5, 50)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Syncing an old copy of the map must not become what the player's next
+    /// save is compared with: all of it would look new and win.
+    #[test]
+    fn an_old_copy_does_not_replace_the_players_newer_backup() {
+        let dir = scratch("old-copy");
+        let lock = Mutex::new(());
+        let req = q("W", "null", "mw$default");
+        let merged = dir.join(format!("merged/{LAYER}/1_-2.zip"));
+        let backup = dir.join(format!("players/Alice/{LAYER}/1_-2.zip"));
+        let now = region(&[(0, 10), (1, 10)]);
+        store_upload(&dir, &lock, "Alice", &req, &now, T1).unwrap();
+        store_upload(&dir, &lock, "Bob", &req, &region(&[(0, 50)]), T2).unwrap();
+
+        let old = region(&[(0, 5), (7, 5)]);
+        let stored = store_upload(&dir, &lock, "Alice", &req, &old, T1 - 1_000).unwrap();
+        assert!(!stored.backup && stored.merged, "it still fills holes");
+        assert_eq!(std::fs::read(&backup).unwrap(), now);
+
+        let next = region(&[(0, 10), (1, 20)]);
+        store_upload(&dir, &lock, "Alice", &req, &next, T2 + 60_000).unwrap();
+        assert_eq!(tiles_of(&merged), vec![(0, 50), (1, 20), (7, 5)]);
+        assert_eq!(std::fs::read(&backup).unwrap(), next);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

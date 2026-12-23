@@ -432,7 +432,7 @@ impl Shader<'_> {
             acc[0] += oc[0] * intensity;
             acc[1] += oc[1] * intensity;
             acc[2] += oc[2] * intensity;
-            sun = (sun - ov.effective_opacity()).max(0);
+            sun = sun.saturating_sub(ov.effective_opacity()).max(0);
             trans_mult *= 1.0 - alpha;
         }
         let floor_bright = if !px.overlays.is_empty() && !glowing && !air {

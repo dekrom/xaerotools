@@ -448,7 +448,9 @@ can:
   forward, to the upload's time, if the upload is a newer observation. An
   upload whose tiles all equal the player's previous upload is not one.
 - The backup is written after the merged file, so a failed merge (500)
-  leaves the previous backup in place for the retry. Re-sending the same
+  leaves the previous backup in place for the retry. An upload older than the
+  backup (an old copy of the map) does not replace it, so "previous upload"
+  above always means the player's newest. Re-sending the same
   bytes with the same `X-XT-Mtime` writes nothing and produces no `tiles`
   event.
 

@@ -101,6 +101,54 @@ pub(crate) fn read_state_nbt(rd: &mut Rd<'_>, major: u16) -> Result<RawNbt, Eof>
     Ok(RawNbt { raw, name })
 }
 
+/// A block state with the entries of its compounds in sorted order: equal for
+/// two spellings of one state. The game writes a compound in `HashMap` order,
+/// and 26.3's root keys do not hash into the order the older ones did, so a
+/// state read from an 8.8 save differs from the same state in a 7.8 one only
+/// in what comes first. Anything that is not well-formed is returned as it is.
+pub(crate) fn order_free(raw: &[u8]) -> Vec<u8> {
+    fn sorted(rd: &mut Rd<'_>, depth: u32) -> Result<Vec<u8>, Eof> {
+        if depth > MAX_NBT_DEPTH {
+            return Err(Eof);
+        }
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let start = rd.pos;
+            let tag = rd.u8()?;
+            if tag == TAG_END {
+                break;
+            }
+            let key_len = rd.u16()? as usize;
+            rd.take(key_len)?;
+            let payload = rd.pos;
+            let mut entry = rd.buf[start..payload].to_vec();
+            if tag == TAG_COMPOUND {
+                entry.extend(sorted(rd, depth + 1)?);
+            } else {
+                skim_payload(rd, tag, depth + 1)?;
+                entry.extend_from_slice(&rd.buf[payload..rd.pos]);
+            }
+            entries.push(entry);
+        }
+        entries.sort();
+        let mut out = entries.concat();
+        out.push(TAG_END);
+        Ok(out)
+    }
+    let mut rd = Rd::new(raw);
+    let read = |rd: &mut Rd<'_>| -> Result<Vec<u8>, Eof> {
+        if rd.u8()? != TAG_COMPOUND {
+            return Err(Eof);
+        }
+        let name_len = rd.u16()? as usize;
+        rd.take(name_len)?;
+        let mut out = rd.buf[..rd.pos].to_vec();
+        out.extend(sorted(rd, 0)?);
+        Ok(out)
+    };
+    read(&mut rd).unwrap_or_else(|Eof| raw.to_vec())
+}
+
 /// Reads one named NBT root tag from the cursor. Returns Err(Eof) on
 /// truncation; malformed-but-complete NBT surfaces as Eof too (the caller
 /// treats it as a truncated region — same recovery path).

@@ -74,15 +74,37 @@ impl Framing {
 /// single small record inflates to gigabytes of pixels from a few kilobytes.
 const MAX_CHUNK_RECORDS: usize = 4 * REGION_CHUNKS * REGION_CHUNKS;
 
+/// Ceilings on what the pixels of one region may carry beyond themselves. The
+/// game stacks at most ten overlays on a pixel and spells each palette entry
+/// out once, and both bounds leave room for a region full of either; without
+/// them a small upload with 255 overlays on every pixel, each with a state of
+/// its own, takes over a gigabyte to hold.
+const MAX_OVERLAYS: usize = 10 * REGION_CHUNKS * REGION_CHUNKS * 16 * 256;
+const MAX_PALETTE_ENTRIES: usize = 1 << 16;
+
 /// Per-region decode state: the palettes being built plus the interning maps
 /// that keep legacy numeric ids from pushing one palette entry per pixel.
 struct Ctx<'a> {
     palettes: &'a mut Palettes,
     legacy_states: HashMap<&'static str, u32>,
     legacy_biomes: HashMap<&'static str, u32>,
+    /// Overlays read so far, against [`MAX_OVERLAYS`].
+    overlays: usize,
 }
 
 impl Ctx<'_> {
+    /// Reads a state palette entry. Past the cap it fails as a cut stream
+    /// does: the region ends there, and is reported as truncated.
+    fn new_state(&mut self, rd: &mut Rd<'_>, major: u16) -> Result<u32, Eof> {
+        if self.palettes.states.len() >= MAX_PALETTE_ENTRIES {
+            return Err(Eof);
+        }
+        let nbt = read_state_nbt(rd, major)?;
+        Ok(self
+            .palettes
+            .push_state(nbt.raw, nbt.name.unwrap_or_default()))
+    }
+
     /// Interns a legacy numeric blockstate as a synthetic `{Name: ...}` NBT
     /// palette entry, so downstream rendering and re-encoding treat it exactly
     /// like a modern state.
@@ -188,6 +210,7 @@ pub fn decode_region(stream: &[u8]) -> Result<DecodedRegion, CodecError> {
         palettes: &mut out.palettes,
         legacy_states: HashMap::new(),
         legacy_biomes: HashMap::new(),
+        overlays: 0,
     };
     let mut pending = pending;
 
@@ -317,9 +340,7 @@ fn read_pixel(
             let packed = rd.i32()?;
             px.state = Some(ctx.legacy_state(packed));
         } else if params & P_STATE_NEW != 0 {
-            let nbt = read_state_nbt(rd, framing.major)?;
-            let name = nbt.name.unwrap_or_default();
-            px.state = Some(ctx.palettes.push_state(nbt.raw, name));
+            px.state = Some(ctx.new_state(rd, framing.major)?);
         } else {
             px.state = Some(rd.i32()? as u32);
         }
@@ -344,6 +365,10 @@ fn read_pixel(
     // 4. Overlays.
     if params & P_HAS_OVERLAYS != 0 {
         let n = rd.u8()?;
+        ctx.overlays += n as usize;
+        if ctx.overlays > MAX_OVERLAYS {
+            return Err(Eof);
+        }
         px.overlays.reserve(n as usize);
         for _ in 0..n {
             px.overlays.push(read_overlay(rd, framing, ctx)?);
@@ -372,6 +397,9 @@ fn read_pixel(
             };
             px.biome = Some(BiomeRef::Palette(ctx.legacy_biome(id)));
         } else if params & P_BIOME_NEW != 0 {
+            if ctx.palettes.biomes.len() >= MAX_PALETTE_ENTRIES {
+                return Err(Eof);
+            }
             // A new palette entry, written either as a numeric id or as text.
             // The game appends one entry per flagged pixel, whatever the id
             // resolves to, so later indices only line up if we do the same:
@@ -415,9 +443,7 @@ fn read_overlay(rd: &mut Rd<'_>, framing: Framing, ctx: &mut Ctx<'_>) -> Result<
             let packed = rd.i32()?;
             ov.state = Some(ctx.legacy_state(packed));
         } else if params & O_STATE_NEW != 0 {
-            let nbt = read_state_nbt(rd, framing.major)?;
-            let name = nbt.name.unwrap_or_default();
-            ov.state = Some(ctx.palettes.push_state(nbt.raw, name));
+            ov.state = Some(ctx.new_state(rd, framing.major)?);
         } else {
             ov.state = Some(rd.i32()? as u32);
         }
@@ -461,6 +487,55 @@ mod tests {
             s.extend(std::iter::repeat_n(0xFFu8, 16 * 4));
         }
         s
+    }
+
+    /// `n` full chunk records whose every pixel carries `overlays` water
+    /// overlays, or — with none — a block state of its own.
+    fn heavy_chunks(n: u8, overlays: u8) -> Vec<u8> {
+        let mut s = vec![0xFFu8];
+        s.extend_from_slice(&((7i32 << 16) | 8).to_be_bytes());
+        for i in 0..n {
+            s.push(((i / 8) << 4) | (i % 8));
+            for _ in 0..16 {
+                for _ in 0..256 {
+                    if overlays > 0 {
+                        s.extend_from_slice(&P_HAS_OVERLAYS.to_be_bytes());
+                        s.push(overlays);
+                        s.extend(std::iter::repeat_n(0u8, 4 * overlays as usize));
+                    } else {
+                        s.extend_from_slice(&(P_NOT_GRASS | P_STATE_NEW).to_be_bytes());
+                        s.extend_from_slice(&[0x0A, 0, 0, 0]);
+                    }
+                }
+                s.push(1); // interpretation version, cave start and depth
+                s.extend_from_slice(&i32::MAX.to_be_bytes());
+                s.push(32);
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn overlays_and_palette_entries_are_capped() {
+        // Ten overlays on every pixel of all 64 chunks: the most a game
+        // writes, and still read whole.
+        let full = decode_region(&heavy_chunks(64, 10)).unwrap();
+        assert!(!full.truncated && full.trailing == 0);
+        assert_eq!(full.region.chunks.len(), 64);
+        let states = decode_region(&heavy_chunks(16, 0)).unwrap();
+        assert!(!states.truncated);
+        assert_eq!(states.palettes.states.len(), MAX_PALETTE_ENTRIES);
+
+        // More than that ends the region where the cap is reached.
+        let over = decode_region(&heavy_chunks(4, 255)).unwrap();
+        assert!(
+            over.truncated && over.region.chunks.len() == 3,
+            "{}",
+            over.region.chunks.len()
+        );
+        let over = decode_region(&heavy_chunks(17, 0)).unwrap();
+        assert!(over.truncated);
+        assert_eq!(over.palettes.states.len(), MAX_PALETTE_ENTRIES);
     }
 
     #[test]

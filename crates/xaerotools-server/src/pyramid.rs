@@ -81,7 +81,11 @@ fn open_conn(path: &Path) -> Result<Connection, String> {
 /// pixels, so a new algorithm must retire every old row or the map shows a
 /// patchwork of old and new looks. Checked via `PRAGMA user_version`, and part
 /// of every tile ETag so browsers do not revalidate old-look tiles either.
-pub(crate) const RENDER_ALGO_VERSION: i32 = 2;
+///
+/// 3: up to 0.5.0 (version 2) a region that did not decode was stored as a
+/// blank thumbnail, and every 8.8 region was one. The renderer is the same,
+/// so only the blank rows go.
+pub(crate) const RENDER_ALGO_VERSION: i32 = 3;
 
 impl PyramidStore {
     /// Opens (or creates) the store. `Err` is advisory — callers run without.
@@ -90,7 +94,15 @@ impl PyramidStore {
         let stored: i32 = read
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if stored != RENDER_ALGO_VERSION {
+        if stored == 2 {
+            read.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM thumbs WHERE t8 = zeroblob(length(t8));
+                 PRAGMA user_version = {RENDER_ALGO_VERSION};
+                 COMMIT;"
+            ))
+            .map_err(|e| e.to_string())?;
+        } else if stored != RENDER_ALGO_VERSION {
             if stored != 0 {
                 eprintln!("pyramid store: render algorithm changed — thumbnails will regenerate");
             }
@@ -237,6 +249,36 @@ fn writer_loop(conn: Connection, rx: mpsc::Receiver<ThumbRow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.5.0 stored a blank thumbnail for each region it could not decode,
+    /// under the region's mtime: read back, they hid every 8.8 region from
+    /// zoomed-out views for as long as the game did not rewrite it.
+    #[test]
+    fn blank_thumbnails_of_older_versions_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("xt-pyr-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pyramid.db");
+        let old = open_conn(&path).unwrap();
+        old.execute_batch(
+            "INSERT INTO thumbs(dir, rx, rz, mtime, t8, t32) VALUES
+                 ('/m', 0, 0, 1, zeroblob(4), zeroblob(8)),
+                 ('/m', 1, 0, 1, x'00000001', zeroblob(8));
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(old);
+        let store = PyramidStore::open(&path).unwrap();
+        assert!(store.load_one("/m", 0, 0, 1).is_none());
+        assert!(store.load_one("/m", 1, 0, 1).is_some());
+        drop(store);
+        let version: i32 = open_conn(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, RENDER_ALGO_VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_and_mtime_filtering() {
