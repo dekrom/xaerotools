@@ -22,11 +22,6 @@ use crate::states::{Props, StateIndex, canonical};
 
 pub const BLOCKS_PER_SECTION: usize = 16 * 16 * 16;
 pub const BIOMES_PER_SECTION: usize = 4 * 4 * 4;
-/// `Strategy.SECTION_STATES`: above this many distinct states in one section
-/// the game stops writing palette indices and writes global registry ids.
-const MAX_STATE_PALETTE_BITS: u32 = 8;
-/// `Strategy.SECTION_BIOMES`: same switch, three bits up.
-const MAX_BIOME_PALETTE_BITS: u32 = 3;
 
 #[derive(Debug)]
 pub enum ChunkError {
@@ -56,13 +51,6 @@ impl std::error::Error for ChunkError {}
 /// silently believed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ChunkStats {
-    /// Sections holding more than 256 distinct states, which the game writes
-    /// as *its own* registry ids rather than palette indices. Those ids belong
-    /// to the download's Minecraft version, not the baked table's, so the
-    /// section is left as air rather than filled with the wrong blocks.
-    pub sections_state_global: usize,
-    /// Same switch for biomes, above eight distinct biomes in one section.
-    pub sections_biome_global: usize,
     /// Packed indices pointing outside their palette (corrupt data).
     pub bad_palette_indices: usize,
     /// Palette entries naming a state the baked table does not have.
@@ -73,8 +61,6 @@ pub struct ChunkStats {
 
 impl ChunkStats {
     pub fn merge(&mut self, o: &ChunkStats) {
-        self.sections_state_global += o.sections_state_global;
-        self.sections_biome_global += o.sections_biome_global;
         self.bad_palette_indices += o.bad_palette_indices;
         self.unknown_states += o.unknown_states;
         self.chunks_unfinished += o.chunks_unfinished;
@@ -221,6 +207,7 @@ pub fn parse(
     // A chunk with no `Status` at all predates the field; the download's own
     // chunks all carry it, and everything that does must say `full`.
     let mut finished = true;
+    let mut has_sections = false;
     loop {
         let tag = c.u8()?;
         if tag == nbt::TAG_END {
@@ -233,7 +220,15 @@ pub fn parse(
                 finished = s == b"minecraft:full" || s == b"full";
             }
             b"sections" if tag == nbt::TAG_LIST => {
+                has_sections = true;
                 sections(&mut c, layout, props, states, bufs, biomes, scratch, stats)?;
+            }
+            // An upgraded world keeps its unvisited chunks in the old format.
+            // Read as air they would erase that ground in a later merge.
+            b"Level" if tag == nbt::TAG_COMPOUND => {
+                return Err(ChunkError::Malformed(
+                    "saved before Minecraft 1.18, which is not supported — run the game's \"Optimize World\" on the save first".into(),
+                ));
             }
             _ => c.skip(tag)?,
         }
@@ -241,6 +236,9 @@ pub fn parse(
     if !finished {
         stats.chunks_unfinished += 1;
         return Ok(Outcome::Unfinished);
+    }
+    if !has_sections {
+        return Err(ChunkError::Malformed("no `sections` list".into()));
     }
     Ok(Outcome::Mapped)
 }
@@ -297,7 +295,7 @@ fn section<'a>(
             b"Y" if tag == nbt::TAG_INT => y = Some(c.i32()?),
             b"block_states" if tag == nbt::TAG_COMPOUND => {
                 paletted(c, &mut state_data, |cur, len| {
-                    state_palette.reserve(len);
+                    state_palette.reserve(len.min(BLOCKS_PER_SECTION));
                     for _ in 0..len {
                         state_palette.push(state_entry(cur, states, scratch, stats)?);
                     }
@@ -306,7 +304,7 @@ fn section<'a>(
             }
             b"biomes" if tag == nbt::TAG_COMPOUND => {
                 paletted(c, &mut biome_data, |cur, len| {
-                    biome_palette.reserve(len);
+                    biome_palette.reserve(len.min(BIOMES_PER_SECTION));
                     for _ in 0..len {
                         biome_palette.push(biomes.intern(cur.str()?));
                     }
@@ -334,15 +332,13 @@ fn section<'a>(
             dst.fill(state_palette[0]);
             bufs.nonair[s] = !props.is_air(state_palette[0] as u32);
         }
+        // However many states there are, a saved section indexes its own
+        // palette. Past 256 only the network format switches to registry ids.
         (len, Some(longs)) => {
             let want = nbt::ceil_log2(len).max(4);
-            if want > MAX_STATE_PALETTE_BITS {
-                stats.sections_state_global += 1;
-            } else {
-                let bits = bits_for(longs.len(), BLOCKS_PER_SECTION, want)?;
-                expand(longs, bits, dst, &state_palette, states.air(), stats);
-                bufs.nonair[s] = state_palette.iter().any(|&v| !props.is_air(v as u32));
-            }
+            let bits = bits_for(longs.len(), BLOCKS_PER_SECTION, want)?;
+            expand(longs, bits, dst, &state_palette, states.air(), stats);
+            bufs.nonair[s] = state_palette.iter().any(|&v| !props.is_air(v as u32));
         }
         (_, None) => {
             return Err(ChunkError::Malformed(
@@ -357,14 +353,9 @@ fn section<'a>(
         (0, _) => {}
         (1, None) => dst.fill(biome_palette[0]),
         (len, Some(longs)) => {
-            let want = nbt::ceil_log2(len);
-            if want > MAX_BIOME_PALETTE_BITS {
-                stats.sections_biome_global += 1;
-                dst.fill(biome_palette[0]);
-            } else {
-                let bits = bits_for(longs.len(), BIOMES_PER_SECTION, want.max(1))?;
-                expand(longs, bits, dst, &biome_palette, biome_palette[0], stats);
-            }
+            let want = nbt::ceil_log2(len).max(1);
+            let bits = bits_for(longs.len(), BIOMES_PER_SECTION, want)?;
+            expand(longs, bits, dst, &biome_palette, biome_palette[0], stats);
         }
         (_, None) => {
             return Err(ChunkError::Malformed(
@@ -554,6 +545,108 @@ mod tests {
         expand(&longs, 4, &mut dst, &[10, 11], 99, &mut stats);
         assert_eq!(dst[0], 99);
         assert_eq!(stats.bad_palette_indices, 1);
+    }
+
+    fn key(out: &mut Vec<u8>, tag: u8, name: &str) {
+        out.push(tag);
+        out.extend((name.len() as u16).to_be_bytes());
+        out.extend(name.as_bytes());
+    }
+
+    /// Parses a chunk whose root compound holds `body`.
+    fn parse_root(body: &[u8]) -> (Result<Outcome, ChunkError>, ChunkBuffers, ChunkStats) {
+        let props = BlockProps::parse(xaero_zvcr::BLOCKPROPS).unwrap();
+        let states = StateIndex::build(&props).unwrap();
+        let layout = Layout::for_dim(xaero_zvcr::zvcr::Dim::Overworld);
+        let mut bufs = ChunkBuffers::new(layout);
+        let mut stats = ChunkStats::default();
+        let mut nbt = vec![nbt::TAG_COMPOUND, 0, 0];
+        nbt.extend(body);
+        nbt.push(nbt::TAG_END);
+        let outcome = parse(
+            &nbt,
+            layout,
+            &props,
+            &states,
+            &mut bufs,
+            &mut BiomeIntern::new(),
+            &mut ChunkScratch::new(),
+            &mut stats,
+        );
+        (outcome, bufs, stats)
+    }
+
+    /// Chunks an upgraded world never revisited keep the pre-1.18 layout. As
+    /// "mapped" they were all air, and air erases real ground in a merge.
+    #[test]
+    fn a_chunk_without_readable_sections_is_an_error_not_air() {
+        let mut old = Vec::new();
+        key(&mut old, nbt::TAG_COMPOUND, "Level");
+        old.push(nbt::TAG_END);
+        let err = parse_root(&old).0.err().expect("a pre-1.18 chunk");
+        assert!(err.to_string().contains("before Minecraft 1.18"), "{err}");
+        let err = parse_root(&[]).0.err().expect("no sections at all");
+        assert!(err.to_string().contains("sections"), "{err}");
+    }
+
+    /// A saved section indexes its own palette however large that is; only the
+    /// network format turns to registry ids past 256 states.
+    #[test]
+    fn a_section_with_more_than_256_states_keeps_its_blocks() {
+        const STATES: usize = 300;
+        let props = BlockProps::parse(xaero_zvcr::BLOCKPROPS).unwrap();
+        let ids: Vec<u32> = (0..props.len() as u32)
+            .filter(|&i| !props.is_air(i))
+            .take(STATES)
+            .collect();
+
+        let mut b = Vec::new();
+        key(&mut b, nbt::TAG_LIST, "sections");
+        b.push(nbt::TAG_COMPOUND);
+        b.extend(1i32.to_be_bytes());
+        key(&mut b, nbt::TAG_BYTE, "Y");
+        b.push(4);
+        key(&mut b, nbt::TAG_COMPOUND, "block_states");
+        key(&mut b, nbt::TAG_LIST, "palette");
+        b.push(nbt::TAG_COMPOUND);
+        b.extend((STATES as i32).to_be_bytes());
+        for &id in &ids {
+            let (block, rest) = match props.name(id).split_once('[') {
+                Some((block, rest)) => (block, rest.trim_end_matches(']')),
+                None => (props.name(id), ""),
+            };
+            key(&mut b, nbt::TAG_STRING, "Name");
+            b.extend((block.len() as u16).to_be_bytes());
+            b.extend(block.as_bytes());
+            key(&mut b, nbt::TAG_COMPOUND, "Properties");
+            for (k, v) in rest.split(',').filter_map(|t| t.split_once('=')) {
+                key(&mut b, nbt::TAG_STRING, k);
+                b.extend((v.len() as u16).to_be_bytes());
+                b.extend(v.as_bytes());
+            }
+            b.extend([nbt::TAG_END, nbt::TAG_END]);
+        }
+        // 300 states take 9 bits, seven to a long.
+        key(&mut b, nbt::TAG_LONG_ARRAY, "data");
+        let entries: Vec<u64> = (0..BLOCKS_PER_SECTION as u64)
+            .map(|i| i % STATES as u64)
+            .collect();
+        b.extend((entries.len().div_ceil(7) as i32).to_be_bytes());
+        for seven in entries.chunks(7) {
+            let long = (seven.iter().enumerate()).fold(0u64, |w, (i, v)| w | (v << (9 * i)));
+            b.extend(long.to_be_bytes());
+        }
+        b.extend([nbt::TAG_END, nbt::TAG_END]);
+
+        let (outcome, bufs, stats) = parse_root(&b);
+        assert!(matches!(outcome, Ok(Outcome::Mapped)));
+        assert_eq!((stats.unknown_states, stats.bad_palette_indices), (0, 0));
+        // Section Y 4 is the ninth of an Overworld that starts at -4.
+        let section = &bufs.blocks[8 * BLOCKS_PER_SECTION..9 * BLOCKS_PER_SECTION];
+        for (i, &got) in section.iter().enumerate() {
+            assert_eq!(got as u32, ids[i % STATES], "block {i}");
+        }
+        assert!(bufs.nonair[8]);
     }
 
     #[test]

@@ -3,12 +3,13 @@
 //! server backup) can be merged underneath your own captured data.
 //!
 //! Input is any directory holding `r.<x>.<z>.mca` files — a world folder, its
-//! `region/` subfolder, or a tree of either; output is a normal Xaero tree that
+//! `region/` subfolder, or a tree of either. Of a world folder only the
+//! dimension `--dim` names is read. Output is a normal Xaero tree that
 //! `xaerotools merge` accepts on either side. Regions are independent, so the
 //! work fans out across cores and the run is resumable: an existing output file
 //! is skipped unless `--overwrite`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -106,31 +107,51 @@ pub fn import_anvil_cmd(args: &[String]) {
     };
 
     let mut files: Vec<PathBuf> = Vec::new();
+    // The same region under two --src dirs would race on one output file; the
+    // first source given wins.
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
     for dir in &src {
         // An unreadable subtree fails the run: silently shrinking the input
         // would let a batched driver stamp a half-converted batch as done.
-        if let Err(e) = collect_regions(dir, &mut files) {
+        let mut found = Vec::new();
+        if let Err(e) = collect_regions(dir, dim, &mut found) {
             fail(&format!("cannot read {}: {e}", dir.display()));
         }
-    }
-    // The same region under two --src dirs would race on one output file; the
-    // first source given wins.
-    let mut seen: HashSet<std::ffi::OsString> = HashSet::new();
-    files.retain(|f| {
-        let name = f.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-        if seen.insert(name) {
-            true
-        } else {
-            eprintln!("  {}: duplicate of an earlier --src, skipped", f.display());
-            false
+        // Twice under one --src there is no order to go by: two worlds, or a
+        // backup inside the world, and picking either is a coin toss.
+        let mut here: HashMap<(i32, i32), &Path> = HashMap::new();
+        for (pos, path) in &found {
+            if let Some(first) = here.insert(*pos, path) {
+                fail(&format!(
+                    "region {},{} is under {} twice:\n  {}\n  {}\npass each folder as its own --src, the one to prefer first",
+                    pos.0,
+                    pos.1,
+                    dir.display(),
+                    first.display(),
+                    path.display()
+                ));
+            }
         }
-    });
+        for (pos, path) in found {
+            if seen.insert(pos) {
+                files.push(path);
+            } else {
+                eprintln!(
+                    "  {}: duplicate of an earlier --src, skipped",
+                    path.display()
+                );
+            }
+        }
+    }
     files.sort();
     if let Some(n) = limit {
         files.truncate(n);
     }
     if files.is_empty() {
-        fail("no r.<x>.<z>.mca files found under the given --src paths");
+        fail(&format!(
+            "no r.<x>.<z>.mca files of the {} found under the given --src paths (--dim picks the dimension)",
+            dim.name()
+        ));
     }
     eprintln!(
         "import-anvil: {} region files, {} dimension, MC {} block table ({} states)",
@@ -206,8 +227,9 @@ pub fn import_anvil_cmd(args: &[String]) {
                 Ok(Outcome::SkippedExisting) => {
                     skipped_existing.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Outcome::SkippedVoid) => {
+                Ok(Outcome::SkippedVoid { stats }) => {
                     skipped_void.fetch_add(1, Ordering::Relaxed);
+                    totals.lock().expect("stats lock").merge(&stats);
                 }
                 Err(e) => {
                     failed.fetch_add(1, Ordering::Relaxed);
@@ -249,18 +271,6 @@ pub fn import_anvil_cmd(args: &[String]) {
     // Anything below this line means part of the world was not represented
     // faithfully. Zero is the expected result for a vanilla download, so the
     // counts are printed loudly rather than folded into a summary.
-    if t.chunk.sections_state_global > 0 {
-        println!(
-            "  WARNING: {} sections held over 256 distinct block states and were left empty",
-            t.chunk.sections_state_global
-        );
-    }
-    if t.chunk.sections_biome_global > 0 {
-        println!(
-            "  WARNING: {} sections held over 8 biomes and fell back to one of them",
-            t.chunk.sections_biome_global
-        );
-    }
     if t.chunk.bad_palette_indices > 0 {
         println!(
             "  WARNING: {} packed indices pointed outside their palette",
@@ -292,7 +302,9 @@ enum Outcome {
         stats: RegionStats,
     },
     SkippedExisting,
-    SkippedVoid,
+    SkippedVoid {
+        stats: RegionStats,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,7 +338,16 @@ fn convert_one(
     let converted =
         region::convert(&bytes, dim, props, states, opts, scratch).map_err(|e| e.to_string())?;
     if converted.non_empty_tiles == 0 {
-        return Ok(Outcome::SkippedVoid);
+        let stats = converted.stats;
+        // Nothing read is not the same as nothing there.
+        if stats.chunks_mapped == 0 && stats.chunks_failed > 0 {
+            return Err(format!(
+                "none of its {} chunks could be read — {}",
+                stats.chunks_failed,
+                stats.first_error.as_deref().unwrap_or("unknown error")
+            ));
+        }
+        return Ok(Outcome::SkippedVoid { stats });
     }
     // The save's own chunk timestamps are the only honest mtime for the output
     // (see below); a region without one cannot be stamped truthfully, and
@@ -399,22 +420,59 @@ fn write_dimension_config(out_root: &Path, world: &str, mw: &str, dim: Dim) -> s
     )
 }
 
-fn collect_regions(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_regions(
+    dir: &Path,
+    dim: Dim,
+    out: &mut Vec<((i32, i32), PathBuf)>,
+) -> std::io::Result<()> {
     let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
     for entry in std::fs::read_dir(dir).map_err(at)? {
         let path = entry.map_err(at)?.path();
         if path.is_dir() {
-            collect_regions(&path, out)?;
-        } else if path
+            if may_hold(&path, dim) {
+                collect_regions(&path, dim, out)?;
+            }
+        } else if let Some(pos) = path
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(xaero_anvil::mca::parse_region_name)
-            .is_some()
         {
-            out.push(path);
+            out.push((pos, path));
         }
     }
     Ok(())
+}
+
+/// Whether a folder met below a `--src` can hold terrain of `dim`.
+///
+/// A world folder keeps every dimension, and the entity and point-of-interest
+/// stores beside each, in files of the same `r.<x>.<z>.mca` names; only the
+/// folder tells them apart. Up to 1.21.11 the Overworld is the world's own
+/// `region/`, the Nether `DIM-1/` and the End `DIM1/`; since 26.1 all three
+/// are `dimensions/minecraft/<name>/`. The `--src` folder itself is not
+/// judged: `--src world/DIM-1 --dim nether` says what it is.
+fn may_hold(path: &Path, dim: Dim) -> bool {
+    fn name_of(p: Option<&Path>) -> Option<&str> {
+        p?.file_name()?.to_str()
+    }
+    let parent = path.parent();
+    if name_of(parent.and_then(Path::parent)) == Some("dimensions") {
+        let id = match dim {
+            Dim::Overworld => "overworld",
+            Dim::Nether => "the_nether",
+            Dim::End => "the_end",
+        };
+        return name_of(parent) == Some("minecraft") && name_of(Some(path)) == Some(id);
+    }
+    match name_of(Some(path)) {
+        Some("entities" | "poi") => false,
+        Some("DIM-1") => dim == Dim::Nether,
+        Some("DIM1") => dim == Dim::End,
+        Some("region") if parent.is_some_and(|w| w.join("level.dat").exists()) => {
+            dim == Dim::Overworld
+        }
+        _ => true,
+    }
 }
 
 fn fail(msg: &str) -> ! {

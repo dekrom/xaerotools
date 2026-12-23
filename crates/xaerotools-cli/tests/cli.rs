@@ -717,3 +717,173 @@ fn db_merge_into_a_copy_keeps_the_lava_rule() {
     assert!(!other.exists(), "a dry run writes nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One uncompressed Anvil chunk holding `block` from Y 64 to 79, or — with no
+/// block — a chunk in the layout Minecraft used before 1.18.
+fn anvil_chunk(block: Option<&str>) -> Vec<u8> {
+    fn key(out: &mut Vec<u8>, tag: u8, name: &str) {
+        out.push(tag);
+        text(out, name);
+    }
+    fn text(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u16).to_be_bytes());
+        out.extend(s.as_bytes());
+    }
+    let mut b = vec![10, 0, 0];
+    let Some(block) = block else {
+        key(&mut b, 10, "Level");
+        b.extend([0, 0]);
+        return b;
+    };
+    key(&mut b, 8, "Status");
+    text(&mut b, "minecraft:full");
+    key(&mut b, 9, "sections");
+    b.push(10);
+    b.extend(1i32.to_be_bytes());
+    key(&mut b, 1, "Y");
+    b.push(4);
+    key(&mut b, 10, "block_states");
+    key(&mut b, 9, "palette");
+    b.push(10);
+    b.extend(1i32.to_be_bytes());
+    key(&mut b, 8, "Name");
+    text(&mut b, block);
+    b.extend([0, 0, 0, 0]);
+    b
+}
+
+/// An `.mca` file with `chunks` in its first slots, stored with compression
+/// `scheme` (3: none) and dated 2023.
+fn mca(chunks: &[Vec<u8>], scheme: u8) -> Vec<u8> {
+    let mut file = vec![0u8; 8192];
+    for (i, chunk) in chunks.iter().enumerate() {
+        let sector = file.len() / 4096;
+        let mut data = ((chunk.len() + 1) as u32).to_be_bytes().to_vec();
+        data.push(scheme);
+        data.extend(chunk);
+        data.resize(data.len().next_multiple_of(4096), 0);
+        let location = ((sector << 8) | (data.len() / 4096)) as u32;
+        file[i * 4..i * 4 + 4].copy_from_slice(&location.to_be_bytes());
+        file[4096 + i * 4..4100 + i * 4].copy_from_slice(&1_700_000_000u32.to_be_bytes());
+        file.extend(data);
+    }
+    file
+}
+
+fn write_mca(dir: &Path, name: &str, bytes: &[u8]) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(name), bytes).unwrap();
+}
+
+/// Runs `import-anvil --src SRC --dim DIM` and lists what it wrote, as
+/// `<dimension folder>/<region>`.
+fn import_anvil(src: &Path, dim: &str, out: &Path) -> (std::process::Output, Vec<String>) {
+    let run = xt(&[
+        "import-anvil",
+        "--src",
+        src.to_str().unwrap(),
+        "--dim",
+        dim,
+        // The one slab of stone these chunks hold would pass for the roof.
+        "--no-nether-roof-removal",
+        "--world",
+        "W",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let mut wrote = Vec::new();
+    for folder in ["null", "DIM-1", "DIM1"] {
+        let map = out.join("W").join(folder).join("mw$default");
+        for e in std::fs::read_dir(map).into_iter().flatten().flatten() {
+            wrote.push(format!("{folder}/{}", e.file_name().to_string_lossy()));
+        }
+    }
+    wrote.sort();
+    (run, wrote)
+}
+
+/// A world folder holds three dimensions, and the entities and points of
+/// interest of each, all in files named `r.X.Z.mca`. Only the terrain of the
+/// dimension asked for may come out, from either folder layout.
+#[test]
+fn import_anvil_takes_one_dimension_out_of_a_world_folder() {
+    let dir = scratch("anvil-dims");
+    let old = dir.join("old");
+    let new = dir.join("new/dimensions/minecraft");
+    let stone = mca(&[anvil_chunk(Some("minecraft:stone"))], 3);
+    let junk = mca(&[vec![10, 0, 0, 0]], 3);
+    for (region, old_dir, new_dir) in [
+        ("r.0.0.mca", old.clone(), new.join("overworld")),
+        ("r.1.1.mca", old.join("DIM-1"), new.join("the_nether")),
+        ("r.-2.-2.mca", old.join("DIM1"), new.join("the_end")),
+    ] {
+        for d in [old_dir, new_dir] {
+            write_mca(&d.join("region"), region, &stone);
+            write_mca(&d.join("entities"), region, &junk);
+            write_mca(&d.join("poi"), region, &junk);
+        }
+    }
+    write_mca(&new.join("../mod/moon/region"), "r.9.9.mca", &stone);
+    for world in [&old, &dir.join("new")] {
+        std::fs::write(world.join("level.dat"), b"").unwrap();
+    }
+    for (n, world) in [&old, &dir.join("new")].into_iter().enumerate() {
+        for (dim, want) in [
+            ("overworld", "null/0_0.zip"),
+            ("nether", "DIM-1/1_1.zip"),
+            ("end", "DIM1/-2_-2.zip"),
+        ] {
+            let (run, wrote) = import_anvil(world, dim, &dir.join(format!("out-{n}-{dim}")));
+            assert_eq!(run.status.code(), Some(0), "{dim}: {run:?}");
+            assert_eq!(wrote, [want], "{dim}: {run:?}");
+        }
+    }
+    // Named directly, a folder is taken at its word.
+    let (_, wrote) = import_anvil(&old.join("DIM-1"), "nether", &dir.join("out-direct"));
+    assert_eq!(wrote, ["DIM-1/1_1.zip"]);
+
+    // Two worlds under one --src: neither copy is the obvious one.
+    let (run, wrote) = import_anvil(&dir, "overworld", &dir.join("out-both"));
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(wrote.is_empty(), "{wrote:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the importer cannot read must not pass for empty ground: a chunk is
+/// left unmapped, and a region with nothing readable in it is a failure.
+#[test]
+fn import_anvil_reports_what_it_cannot_read() {
+    let dir = scratch("anvil-unreadable");
+    let stone = anvil_chunk(Some("minecraft:stone"));
+    let old = anvil_chunk(None);
+    write_mca(
+        &dir.join("mixed"),
+        "r.0.0.mca",
+        &mca(&[stone.clone(), old.clone()], 3),
+    );
+    write_mca(&dir.join("old"), "r.0.0.mca", &mca(&[old], 3));
+    write_mca(&dir.join("lz4"), "r.0.0.mca", &mca(&[stone], 4));
+
+    let out = dir.join("out-mixed");
+    let (run, wrote) = import_anvil(&dir.join("mixed"), "overworld", &out);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(text.contains("1 mapped, 1 unreadable"), "{text}");
+    assert!(text.contains("before Minecraft 1.18"), "{text}");
+    assert_eq!(wrote, ["null/0_0.zip"]);
+    let bytes = std::fs::read(out.join("W/null/mw$default/0_0.zip")).unwrap();
+    let region = xaero_core::decode_region(&xaero_core::read_region_container(&bytes).unwrap());
+    let tiles: usize = (region.unwrap().region.chunks.iter())
+        .map(|(_, c)| c.tiles.iter().flatten().count())
+        .sum();
+    assert_eq!(tiles, 1, "the old chunk came out as a tile of air");
+
+    for (src, why) in [("old", "before Minecraft 1.18"), ("lz4", "compression 4")] {
+        let (run, wrote) = import_anvil(&dir.join(src), "overworld", &dir.join("out").join(src));
+        let text = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        assert!(text.contains(why), "{text}");
+        assert!(wrote.is_empty(), "{wrote:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
