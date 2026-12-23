@@ -2565,7 +2565,11 @@ fn public_path(st: &AppState, worlds: &[WorldEntry], path: &Path) -> String {
         .filter_map(|we| Some((&we.root, path.strip_prefix(&we.root).ok()?)))
         .max_by_key(|(root, _)| root.as_os_str().len());
     match inside {
-        Some((root, rel)) => format!("{}/{}", public_root(st, root), rel.display()),
+        // Joined by hand: `rel.display()` would mix a Windows host's `\` into
+        // a key that is otherwise `/`-separated.
+        Some((root, rel)) => rel.iter().fold(public_root(st, root), |key, part| {
+            format!("{key}/{}", part.to_string_lossy())
+        }),
         None => path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())

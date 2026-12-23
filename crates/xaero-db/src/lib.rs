@@ -1015,12 +1015,18 @@ mod tests {
         assert!(!sidecar_pending(&src, "-wal"));
 
         // A destination left by a killed run: the same file with more rows
-        // committed to a WAL that nothing ever checkpointed.
+        // committed to a WAL that nothing ever checkpointed. Written beside it
+        // and copied over: a killed process holds no handle, and Windows
+        // refuses to delete a file that is still open.
+        let live = dir.join("live.db");
+        std::fs::copy(&src, &live).unwrap();
+        let writer = open_wal_writer(&live);
+        write_rows(&writer, 2..7);
         let dest = dir.join("out.db");
-        std::fs::copy(&src, &dest).unwrap();
-        let killed = open_wal_writer(&dest);
-        write_rows(&killed, 2..7);
-        std::mem::forget(killed);
+        std::fs::copy(&live, &dest).unwrap();
+        std::fs::copy(sidecar(&live, "-wal"), sidecar(&dest, "-wal")).unwrap();
+        std::fs::write(sidecar(&dest, "-shm"), b"stale").unwrap();
+        drop(writer);
         assert!(sidecar_pending(&dest, "-wal"));
 
         snapshot_db(&src, &dest).unwrap();

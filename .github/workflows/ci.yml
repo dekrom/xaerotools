@@ -14,6 +14,9 @@ env:
 jobs:
   test:
     strategy:
+      # One platform's failure must not cancel the others: which of them are
+      # broken is the point of the matrix.
+      fail-fast: false
       matrix:
         # Half the release matrix is macOS; without it here a macOS-only break
         # first shows up at tag time and withholds every platform's zip.
